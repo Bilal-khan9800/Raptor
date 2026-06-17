@@ -1,0 +1,46 @@
+.map-display-container .search-results {
+    list-style: none;
+    padding: 0;
+    margin: 5px 0;
+}
+
+.map-display-container .search-result {
+    padding: 5px;
+    cursor: pointer;
+}
+
+.map-display-container .search-result.selected {
+    background-color: #e6f7ff;
+}
+
+.map-key {
+    border: 1px solid black;
+    width: 250px;
+    padding: 0 0.5rem;
+    height: auto;
+    max-height: 70vh;
+    overflow-y: hidden;
+    position: "absolute";
+    top: "10px";
+    right: "10px";
+    background-color: "white";
+    padding: "10px";
+    z-index: 1;
+}
+
+.map-key h3 {
+    text-align: center;
+}
+
+.map-key ul {
+    list-style: none;
+}
+
+.marginbot {
+    margin-bottom: 15px;
+}
+
+.ul-custom {
+    padding-inline-start: 10px;
+}
+

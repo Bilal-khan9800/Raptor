@@ -1,0 +1,26 @@
+.map-marker-center {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 30px;
+    height: 30px;
+    background-image: url("https://cdn-icons-png.flaticon.com/512/684/684908.png");
+    background-size: contain;
+    background-repeat: no-repeat;
+    transform: translate(-50%, -100%);
+    z-index: 10;
+    pointer-events: none;
+}
+
+.address-popup {
+    background: white;
+    padding: 4px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+    margin-bottom: 6px;
+    text-align: center;
+    width: 250px !important;
+    margin-left: -100px;
+}
+

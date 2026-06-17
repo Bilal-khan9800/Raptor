@@ -1,0 +1,73 @@
+/* NewRequestForm Styles */
+.search-results {
+    border-radius: 4px;
+}
+
+.search-results div:hover {
+    background-color: rgba(24, 144, 255, 0.1);
+    border-radius: 2px;
+    padding: 5px;
+}
+
+/* Override Ant Design Borders */
+.custom-dark-border .ant-select-selector,
+.custom-dark-border.ant-picker,
+.custom-dark-border.ant-input,
+.custom-dark-border .ant-input,
+.custom-dark-border.ant-input-affix-wrapper,
+.custom-dark-border .ant-input-affix-wrapper {
+    border-color: #000000 !important;
+    background-color: #ffffff !important;
+}
+
+/* Override Browser Autofill Native Backgrounds */
+.custom-dark-border input:-webkit-autofill,
+.custom-dark-border input:-webkit-autofill:hover,
+.custom-dark-border input:-webkit-autofill:focus,
+.custom-dark-border input:-webkit-autofill:active {
+    -webkit-box-shadow: 0 0 0 30px white inset !important;
+    -webkit-text-fill-color: black !important;
+    transition: background-color 5000s ease-in-out 0s;
+}
+
+/* Ensure hover/focus states also respect the dark theme or stay visible */
+.custom-dark-border .ant-select-selector:hover,
+.custom-dark-border.ant-picker:hover,
+.custom-dark-border.ant-input:hover,
+.custom-dark-border .ant-input:hover,
+.custom-dark-border.ant-input-affix-wrapper:hover,
+.custom-dark-border .ant-input-affix-wrapper:hover,
+.custom-dark-border.ant-input-affix-wrapper-focused,
+.custom-dark-border .ant-input-affix-wrapper-focused {
+    border-color: #000000 !important;
+    background-color: #ffffff !important;
+}
+
+/* Darken Placeholders using the same class */
+.custom-dark-border::placeholder,
+.custom-dark-border .ant-input::placeholder {
+    color: #000000 !important;
+    opacity: 1;
+}
+
+/* Select Placeholder */
+.custom-dark-border .ant-select-selection-placeholder {
+    color: #000000 !important;
+    opacity: 1;
+}
+
+/* DatePicker Placeholder */
+.custom-dark-border input::placeholder {
+    color: #000000 !important;
+    opacity: 1;
+}
+
+/* Reduce space between label and input */
+.ant-form-item-label {
+    padding-bottom: 0px !important;
+}
+
+/* Ensure Form.Item doesn't add extra margin */
+.ant-form-item {
+    margin-bottom: 12px; /* Adjust if needed */
+}

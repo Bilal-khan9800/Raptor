@@ -1,0 +1,84 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    // Use a recent version of JavaScript for modern features
+    "module": "NodeNext",
+    // CommonJS for Node.js compatibility
+    "lib": [
+      "ESNext"
+    ],
+    // Include the ES2023 standard library
+    "outDir": "./dist/server",
+    // Redirect output structure to the 'dist' directory
+    "rootDir": "./src",
+    // Specify the root directory of input files
+    "strict": true,
+    // Enable all strict type-checking options
+    "moduleResolution": "NodeNext",
+    // Node module resolution
+    "esModuleInterop": true,
+    // Enable interoperability between CommonJS and ES Modules
+    "resolveJsonModule": true,
+    // Include modules that import JSON files
+    "skipLibCheck": true,
+    // Skip type checking of declaration files
+    "forceConsistentCasingInFileNames": true,
+    // Disallow inconsistently cased references to the same file
+    "allowSyntheticDefaultImports": true,
+    // Allow default imports from modules with no default export
+    "strictNullChecks": true,
+    // Ensure strict null checking
+    "noImplicitAny": true,
+    // Raise an error on expressions and declarations with an implied 'any' type
+    "noImplicitThis": true,
+    // Raise an error on 'this' expressions with an implied 'any' type
+    "noUnusedLocals": true,
+    // Report errors on unused local variables
+    "noImplicitOverride": true,
+    // Ensure methods explicitly override a base class method
+    "noUnusedParameters": true,
+    // Report errors on unused parameters
+    "noFallthroughCasesInSwitch": true,
+    // Report errors for fallthrough cases in switch statements
+    "noImplicitReturns": true,
+    // Report errors for functions that do not return at all code paths
+    "strictFunctionTypes": true,
+    // When assigning functions, check to ensure parameters and the return values are subtype-compatible.
+    "strictPropertyInitialization": true,
+    // Check for class properties that are declared but not set in the constructor
+    "typeRoots": [
+      "./node_modules/@types"
+    ],
+    // Specify the root folder for type definitions
+    "baseUrl": ".",
+    // Base directory to resolve non-relative module names
+    "emitDecoratorMetadata": true,
+    // Enable decorator metadata for frameworks like TypeORM
+    "experimentalDecorators": true,
+    // Enable experimental support for decorators
+    "allowJs": true,
+    // Allow JavaScript files to be imported inside your TypeScript files
+    "checkJs": true,
+    // Disable type checking for JavaScript files
+    "removeComments": true,
+    // Removes comments from emitted js files
+    "sourceMap": false,
+    "incremental": false
+  },
+  "exclude": [
+    "dist",
+    "__tests__",
+    "client",
+    "**/*.spec.ts",
+    // Exclude test files
+    "**/*.test.ts",
+    // Exclude test files
+    "frontend-vite"
+  ],
+  "include": [
+    "**/*.ts",
+    // Include all TypeScript files
+    "**/*.js"
+    // Optionally include JavaScript files if migrating from JS to TS
+  ]
+}

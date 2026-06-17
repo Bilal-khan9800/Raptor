@@ -1,0 +1,65 @@
+.nodes-table-container {
+    padding: 8px;
+    background-color: transparent;
+    border: 1px solid #d9d9d9;
+    border-radius: 4px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
+}
+
+.nodes-table-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+}
+
+.nodes-table-header h3 {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.ant-checkbox-wrapper {
+    font-weight: normal;
+    font-size: 11px;
+}
+
+.ant-table-cell {
+    font-size: 10px;
+    font-weight: 500;
+    padding: 4px 6px !important;
+}
+
+.ant-table-thead > tr > th {
+    font-size: 10px;
+    padding: 4px 6px !important;
+}
+
+/* Icon styles */
+.icon {
+    font-size: 14px;
+    line-height: 16px;
+    text-align: center;
+}
+
+/* Node shapes */
+.icon.filled-triangle::before {
+    content: '\25B2'; /* Black triangle */
+}
+
+.icon.filled-circle::before {
+    content: '\25CF'; /* Black circle */
+}
+
+.icon.filled-pentagon::before {
+    content: '\2B1F'; /* Black pentagon */
+}
+
+.icon.filled-diamond::before {
+    content: '\25C6'; /* Black diamond */
+}
+
+.icon.filled-square::before {
+    content: '\25A0'; /* Black square */
+}
+

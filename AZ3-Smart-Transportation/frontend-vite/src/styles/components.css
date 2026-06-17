@@ -1,0 +1,593 @@
+/* ============================================
+   COMPONENT STYLES
+   ========================
+   
+   
+   ==================== */
+
+/* ============================================
+   BUTTONS
+   ============================================ */
+
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--spacing-md) var(--spacing-lg);
+    border-radius: var(--radius-md);
+    font-size: var(--font-size-body);
+    font-weight: var(--font-weight-medium);
+    border: none;
+    cursor: pointer;
+    transition: all var(--transition-base);
+    text-decoration: none;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* Primary Button */
+.btn-primary {
+    background-color: var(--color-primary);
+    color: white;
+    box-shadow: 0 4px 12px rgba(59, 130, 246, 0.3);
+}
+
+.btn-primary:hover:not(:disabled) {
+    background-color: var(--color-primary-dark);
+    box-shadow: 0 6px 16px rgba(59, 130, 246, 0.4);
+    transform: translateY(-2px);
+}
+
+.btn-primary:active:not(:disabled) {
+    transform: translateY(0);
+}
+
+/* Secondary Button */
+.btn-secondary {
+    background-color: var(--color-bg-tertiary);
+    color: var(--color-text-primary);
+    border: 1px solid var(--color-border);
+}
+
+.btn-secondary:hover:not(:disabled) {
+    background-color: var(--color-bg-tertiary);
+    border-color: var(--color-primary);
+    color: var(--color-primary);
+}
+
+/* Danger Button */
+.btn-danger {
+    background-color: var(--color-danger);
+    color: white;
+    box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
+}
+
+.btn-danger:hover:not(:disabled) {
+    background-color: #dc2626;
+    box-shadow: 0 6px 16px rgba(239, 68, 68, 0.4);
+    transform: translateY(-2px);
+}
+
+/* Success Button */
+.btn-success {
+    background-color: var(--color-success);
+    color: white;
+    box-shadow: 0 4px 12px rgba(16, 185, 129, 0.3);
+}
+
+.btn-success:hover:not(:disabled) {
+    background-color: #059669;
+    box-shadow: 0 6px 16px rgba(16, 185, 129, 0.4);
+    transform: translateY(-2px);
+}
+
+/* ============================================
+   CARDS
+   ============================================ */
+
+.card {
+    background-color: var(--color-bg-secondary);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    padding: var(--spacing-xl);
+    box-shadow: var(--shadow-md);
+    transition: all var(--transition-base);
+}
+
+.card:hover {
+    box-shadow: var(--shadow-lg);
+    transform: translateY(-4px);
+    border-color: var(--color-primary);
+}
+
+.card-header {
+    font-size: var(--font-size-h3);
+    font-weight: var(--font-weight-semibold);
+    color: var(--color-text-primary);
+    margin-bottom: var(--spacing-md);
+    padding-bottom: var(--spacing-md);
+    border-bottom: 1px solid var(--color-border);
+}
+
+.card-body {
+    font-size: var(--font-size-body);
+    color: var(--color-text-secondary);
+    line-height: var(--line-height-loose);
+}
+
+/* ============================================
+   INPUT FIELDS
+   ============================================ */
+
+.input-field {
+    background-color: var(--color-bg-tertiary);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    padding: var(--spacing-md) var(--spacing-md);
+    font-size: var(--font-size-body);
+    color: var(--color-text-primary);
+    transition: all var(--transition-base);
+    font-family: var(--font-family-base);
+}
+
+.input-field::placeholder {
+    color: var(--color-text-tertiary);
+}
+
+.input-field:focus {
+    outline: none;
+    border-color: var(--color-primary);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+}
+
+.input-field:disabled {
+    background-color: var(--color-bg-secondary);
+    color: var(--color-text-tertiary);
+    cursor: not-allowed;
+}
+
+/* Search Input Styling */
+.ant-input-search {
+    width: 100%;
+}
+
+.ant-input-search .ant-input {
+    background-color: #f0f0f0 !important;
+    border: 1px solid #d9d9d9 !important;
+    border-radius: 4px !important;
+    padding: 8px 12px !important;
+    font-size: 14px !important;
+    color: var(--color-text-primary) !important;
+    transition: all var(--transition-base);
+}
+
+.ant-input-search .ant-input::placeholder {
+    color: #999999 !important;
+}
+
+.ant-input-search .ant-input:focus {
+    border-color: var(--color-primary) !important;
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2) !important;
+    background-color: #f0f0f0 !important;
+}
+
+.ant-input-search .ant-input-group {
+    width: 100%;
+}
+
+.ant-input-search .ant-input-group-addon {
+    background-color: #f0f0f0 !important;
+    border: 1px solid #d9d9d9 !important;
+}
+
+.ant-input-search .ant-input-group-addon button {
+    background-color: transparent !important;
+    border: none !important;
+    color: var(--color-primary) !important;
+}
+
+/* ============================================
+   TABLES
+   ============================================ */
+
+.table-container {
+    background-color: var(--color-bg-secondary);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    box-shadow: var(--shadow-md);
+    width: 100%;
+}
+
+.table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.table thead {
+    background-color: var(--color-bg-tertiary);
+}
+
+.table thead th {
+    padding: var(--spacing-lg);
+    font-weight: var(--font-weight-semibold);
+    font-size: var(--font-size-label);
+    color: var(--color-text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    border-bottom: 1px solid var(--color-border);
+    text-align: left;
+    white-space: nowrap;
+}
+
+.table tbody tr {
+    border-bottom: 1px solid var(--color-border);
+    transition: background-color var(--transition-fast);
+}
+
+.table tbody tr:hover {
+    background-color: var(--color-bg-tertiary);
+    cursor: pointer;
+}
+
+.table tbody td {
+    padding: var(--spacing-lg);
+    font-size: var(--font-size-body);
+    color: var(--color-text-primary);
+    vertical-align: middle;
+    word-break: break-word;
+}
+
+/* Ant Design Table Responsive Styles */
+.ant-table {
+    font-size: 15px !important;
+    background: var(--color-bg-secondary);
+}
+
+.ant-table-thead > tr > th {
+    background-color: var(--color-bg-tertiary);
+    color: var(--color-text-secondary);
+    font-weight: var(--font-weight-semibold);
+    border-bottom: 1px solid var(--color-border);
+    padding: 16px 18px !important;
+    white-space: nowrap;
+    font-size: 15px !important;
+}
+
+.ant-table-tbody > tr {
+    background-color: var(--color-bg-secondary);
+    transition: background-color var(--transition-fast);
+}
+
+.ant-table-tbody > tr:hover > td {
+    background-color: var(--color-bg-tertiary);
+}
+
+.ant-table-tbody > tr > td {
+    border-bottom: 1px solid var(--color-border);
+    padding: 14px 18px !important;
+    color: var(--color-text-primary);
+    word-break: break-word;
+    font-size: 14px !important;
+}
+
+/* Table Wrapper for Horizontal Scrolling */
+.ant-table-wrapper {
+    width: 100%;
+    overflow-x: auto !important;
+}
+
+.ant-table-container {
+    width: 100%;
+    overflow-x: auto !important;
+}
+
+/* Force horizontal scrollbar to always show when needed */
+.ant-table-scroll {
+    overflow-x: auto !important;
+}
+
+.ant-table-body {
+    overflow-x: auto !important;
+}
+
+.rc-virtual-list-holder {
+    overflow-x: auto !important;
+}
+
+/* Ensure scrollbar appears from the start, not just at bottom */
+.ant-table-wrapper .ant-table {
+    overflow-x: auto !important;
+}
+
+.ant-table-wrapper .ant-table-container {
+    overflow-x: auto !important;
+}
+
+/* Responsive Table Scrolling */
+@media (max-width: 1024px) {
+    .ant-table-thead > tr > th {
+        padding: 14px 14px !important;
+        font-size: 14px !important;
+    }
+
+    .ant-table-tbody > tr > td {
+        padding: 12px 14px !important;
+        font-size: 13px !important;
+    }
+}
+
+@media (max-width: 768px) {
+    .ant-table-thead > tr > th {
+        padding: 12px 12px !important;
+        font-size: 13px !important;
+    }
+
+    .ant-table-tbody > tr > td {
+        padding: 10px 12px !important;
+        font-size: 12px !important;
+    }
+}
+
+/* ============================================
+   PAGINATION
+   ============================================ */
+
+.pagination-container {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    margin-top: 24px;
+    margin-bottom: 24px;
+    width: 100%;
+    padding: 0 16px;
+}
+
+.ant-pagination {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+}
+
+.ant-pagination-item {
+    background-color: transparent !important;
+    border: 2px solid #d9d9d9 !important;
+    border-radius: 4px !important;
+    min-width: 36px !important;
+    height: 36px !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    cursor: pointer !important;
+    transition: all 0.3s ease !important;
+    color: var(--color-text-primary) !important;
+    font-weight: 500 !important;
+    font-size: 14px !important;
+}
+
+.ant-pagination-item:hover {
+    border-color: var(--color-primary) !important;
+    color: var(--color-primary) !important;
+}
+
+.ant-pagination-item-active {
+    background-color: transparent !important;
+    border-color: var(--color-primary) !important;
+    color: var(--color-primary) !important;
+    border-width: 2px !important;
+}
+
+.ant-pagination-item-active:hover {
+    background-color: transparent !important;
+    border-color: var(--color-primary-dark) !important;
+    color: var(--color-primary-dark) !important;
+}
+
+.ant-pagination-prev,
+.ant-pagination-next {
+    background-color: transparent !important;
+    border: 2px solid #d9d9d9 !important;
+    border-radius: 4px !important;
+    min-width: 36px !important;
+    height: 36px !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    cursor: pointer !important;
+    transition: all 0.3s ease !important;
+    color: var(--color-text-primary) !important;
+}
+
+.ant-pagination-prev:hover,
+.ant-pagination-next:hover {
+    border-color: var(--color-primary) !important;
+    color: var(--color-primary) !important;
+}
+
+.ant-pagination-prev:disabled,
+.ant-pagination-next:disabled {
+    opacity: 0.5 !important;
+    cursor: not-allowed !important;
+}
+
+.ant-pagination-options {
+    display: flex;
+    gap: var(--spacing-md);
+    align-items: center;
+}
+
+.ant-pagination-options-quick-jumper {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-sm);
+    color: var(--color-text-secondary);
+}
+
+.ant-pagination-options-quick-jumper input {
+    background-color: var(--color-bg-tertiary);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    padding: var(--spacing-sm) var(--spacing-md);
+    color: var(--color-text-primary);
+    width: 50px;
+    transition: all var(--transition-fast);
+}
+
+.ant-pagination-options-quick-jumper input:focus {
+    outline: none;
+    border-color: var(--color-primary);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+}
+
+/* Responsive Pagination */
+@media (max-width: 768px) {
+    .pagination-container {
+        margin-top: var(--spacing-lg);
+        margin-bottom: var(--spacing-lg);
+    }
+
+    .ant-pagination-item,
+    .ant-pagination-prev,
+    .ant-pagination-next {
+        min-width: 28px;
+        height: 28px;
+        font-size: 12px;
+    }
+
+    .ant-pagination-options-quick-jumper input {
+        width: 40px;
+        padding: var(--spacing-xs) var(--spacing-sm);
+        font-size: 12px;
+    }
+}
+
+/* ============================================
+   MODALS
+   ============================================ */
+
+.modal-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background-color: rgba(0, 0, 0, 0.7);
+    backdrop-filter: blur(4px);
+    z-index: var(--z-modal-backdrop);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.modal-content {
+    background-color: var(--color-bg-secondary);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    padding: var(--spacing-2xl);
+    max-width: 500px;
+    width: 90%;
+    box-shadow: var(--shadow-2xl);
+    animation: slideUp var(--transition-base);
+    z-index: var(--z-modal);
+}
+
+/* ============================================
+   BADGES & TAGS
+   ============================================ */
+
+.badge {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--spacing-sm) var(--spacing-md);
+    border-radius: var(--radius-md);
+    font-size: var(--font-size-label);
+    font-weight: var(--font-weight-medium);
+    white-space: nowrap;
+}
+
+.badge-primary {
+    background-color: rgba(59, 130, 246, 0.1);
+    color: var(--color-primary);
+}
+
+.badge-success {
+    background-color: rgba(16, 185, 129, 0.1);
+    color: var(--color-success);
+}
+
+.badge-warning {
+    background-color: rgba(245, 158, 11, 0.1);
+    color: var(--color-warning);
+}
+
+.badge-danger {
+    background-color: rgba(239, 68, 68, 0.1);
+    color: var(--color-danger);
+}
+
+/* ============================================
+   LOADING STATES
+   ============================================ */
+
+.loading {
+    opacity: 0.7;
+    animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.spinner {
+    display: inline-block;
+    width: 20px;
+    height: 20px;
+    border: 3px solid rgba(59, 130, 246, 0.2);
+    border-top-color: var(--color-primary);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+/* ============================================
+   ALERTS
+   ============================================ */
+
+.alert {
+    padding: var(--spacing-lg);
+    border-radius: var(--radius-md);
+    border-left: 4px solid;
+    margin-bottom: var(--spacing-lg);
+}
+
+.alert-success {
+    background-color: rgba(16, 185, 129, 0.1);
+    border-color: var(--color-success);
+    color: var(--color-success);
+}
+
+.alert-warning {
+    background-color: rgba(245, 158, 11, 0.1);
+    border-color: var(--color-warning);
+    color: var(--color-warning);
+}
+
+.alert-danger {
+    background-color: rgba(239, 68, 68, 0.1);
+    border-color: var(--color-danger);
+    color: var(--color-danger);
+}
+
+.alert-info {
+    background-color: rgba(6, 182, 212, 0.1);
+    border-color: var(--color-info);
+    color: var(--color-info);
+}
+
