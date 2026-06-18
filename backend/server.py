@@ -11,13 +11,15 @@ The hot path supports four request shapes:
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import socketio
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from config import CONFIG, CALIF_TZ
@@ -758,6 +760,36 @@ async def update_carpool_seats(ride_id: str, body: SeatUpdate):
 @app.get("/health")
 async def health():
     return {"status": "ok", "data_loaded": data_loaded}
+
+
+# --------------------------------------------------------------------------- #
+# Frontend static build (Vite dist/)
+# --------------------------------------------------------------------------- #
+FRONTEND_DIST = Path(__file__).resolve().parent / "dist"
+
+if FRONTEND_DIST.is_dir():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
+
+    @app.get("/")
+    async def serve_frontend_index():
+        return FileResponse(FRONTEND_DIST / "index.html")
+
+    @app.get("/vite.svg")
+    async def serve_vite_svg():
+        return FileResponse(FRONTEND_DIST / "vite.svg")
+
+    @app.get("/{full_path:path}")
+    async def serve_frontend_spa(full_path: str):
+        if full_path.startswith(("api/", "socket.io")) or full_path == "health":
+            raise HTTPException(status_code=404)
+        candidate = FRONTEND_DIST / full_path
+        if candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(FRONTEND_DIST / "index.html")
+else:
+    print(f"[frontend] dist not found at {FRONTEND_DIST}; static routes disabled")
 
 
 if __name__ == "__main__":
