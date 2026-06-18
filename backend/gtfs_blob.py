@@ -25,7 +25,7 @@ def _has_gtfs_data(data_dir: Path) -> bool:
 
 
 def ensure_gtfs_data() -> None:
-    """Populate backend/gtfs_data from Vercel Blob when not present locally."""
+    """Populate GTFS dir from Vercel Blob when not present locally."""
     data_dir = Path(GTFS_DATA_DIR)
     if _has_gtfs_data(data_dir):
         print(f"[gtfs-blob] using existing data at {data_dir}")

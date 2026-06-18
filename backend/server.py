@@ -41,7 +41,7 @@ sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
 
 
 def _load_gtfs() -> None:
-    """Load GTFS from backend/gtfs_data at startup."""
+    """Load GTFS at startup (from local gtfs_data or /tmp on Vercel)."""
     global router_instance, carpool_service, stops_cache, shapes_cache, data_loaded
     try:
         ensure_gtfs_data()

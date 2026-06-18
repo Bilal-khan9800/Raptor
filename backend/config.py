@@ -17,7 +17,21 @@ from pytz import timezone
 
 CALIF_TZ = timezone("America/Los_Angeles")
 BACKEND_DIR = Path(__file__).resolve().parent
-GTFS_DATA_DIR = BACKEND_DIR / "gtfs_data"
+
+
+def _resolve_gtfs_data_dir() -> Path:
+    """
+    Writable GTFS directory.
+
+    Vercel serverless mounts /var/task read-only; use /tmp there.
+    """
+    if os.environ.get("VERCEL"):
+        return Path("/tmp/gtfs_data")
+    raw = os.environ.get("RAPTOR_DATA_DIR", "").strip()
+    if raw:
+        candidate = Path(raw)
+        return candidate if candidate.is_absolute() else BACKEND_DIR / candidate
+    return BACKEND_DIR / "gtfs_data"
 
 
 # --------------------------------------------------------------------------- #
@@ -59,6 +73,8 @@ def _load_dotenv() -> None:
 
 
 _load_dotenv()
+
+GTFS_DATA_DIR = _resolve_gtfs_data_dir()
 
 
 # --------------------------------------------------------------------------- #
