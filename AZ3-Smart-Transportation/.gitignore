@@ -24,7 +24,6 @@ web_modules/
 client/node_modules/
 
 # Build and output directories
-#dist/
 dist-ssr/
 .next/
 out/
