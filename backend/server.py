@@ -1,14 +1,17 @@
 """
 FastAPI + Socket.IO server exposing the in-memory RAPTOR router.
 
-The hot path (`/api/route`) performs a single Range RAPTOR sweep over the
-configurable dynamic time window around the "leave now" departure time. No
-database access, no process pool, no per-request data duplication.
+The hot path supports four request shapes:
+    /api/route                  — classic stop-to-stop (HTTP GET)
+    /api/route-by-coords        — universal stop|address -> stop|address (POST)
+    /api/places/autocomplete    — proxied Google Places autocomplete
+    /api/places/details         — proxied Google Place details
 """
 
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import List, Optional, Tuple
 
 import socketio
 import uvicorn
@@ -21,6 +24,8 @@ from config import CONFIG, CALIF_TZ
 from raptor_engine import load_all_data, RaptorRouter
 from carpool import CarpoolService
 from osrm_client import close_all as close_osrm
+from address_search import EndPoint, build_seeds, compute_walking_legs_batch
+import geocoding
 
 # --------------------------------------------------------------------------- #
 # Global state
@@ -54,7 +59,7 @@ async def _load_data_task():
                 print(f"[carpool] load failed: {exc}")
 
         await sio.emit("sync_complete", {"total_stops": len(stops)})
-    except Exception as exc:  # pragma: no cover - defensive
+    except Exception as exc:
         import traceback
         print(f"ERROR LOADING DATA: {exc}")
         traceback.print_exc()
@@ -62,12 +67,13 @@ async def _load_data_task():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("--- RAPTOR SERVER (Range RAPTOR + Carpool, in-memory) ---")
+    print("--- RAPTOR SERVER (Range RAPTOR + Address + Carpool, in-memory) ---")
     asyncio.create_task(_load_data_task())
     try:
         yield
     finally:
         await close_osrm()
+        await geocoding.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -85,16 +91,12 @@ socket_app = socketio.ASGIApp(sio, app)
 # Formatting helpers
 # --------------------------------------------------------------------------- #
 def format_time(seconds: int) -> str:
-    s = int(seconds)
-    total_minutes = s // 60
-    return f"{(total_minutes // 60) % 24:02d}:{total_minutes % 60:02d}:{s % 60:02d}"
+    """Format seconds since midnight, wrapping correctly across day boundaries."""
+    s = int(seconds) % CONFIG.SECONDS_PER_DAY
+    return f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
 
 
 def slice_shape(shape_pts, from_lat, from_lon, to_lat, to_lon):
-    """
-    Extract the road sub-polyline between two stops on a dense OSRM geometry.
-    shape_pts are (lat, lon).
-    """
     if not shape_pts or len(shape_pts) < 2:
         return [[from_lat, from_lon], [to_lat, to_lon]]
 
@@ -149,11 +151,152 @@ def _build_step(leg):
     else:
         step["RouteId"] = None
         step["Shape"] = [[from_stop.lat, from_stop.lon], [to_stop.lat, to_stop.lon]]
+        step["Mode"] = "walk"
     return step
 
 
+def _enrich_walk_step(step: dict, walk_info: dict) -> None:
+    """Replace a walk step's straight-line Shape with an OSRM road geometry."""
+    shape = walk_info.get("shape") or []
+    if len(shape) >= 2:
+        step["Shape"] = shape
+    step["WalkSource"] = walk_info.get("source", "osrm")
+    step["WalkDistanceMeters"] = float(walk_info.get("distance_m", 0.0))
+
+
+async def _batch_walk_geometries(specs: dict) -> dict:
+    """Run OSRM for every unique walk spec in parallel. specs: key -> (lat,lon)*2."""
+    if not specs:
+        return {}
+    keys = list(specs.keys())
+    results = await compute_walking_legs_batch([specs[k] for k in keys])
+    return {k: r for k, r in zip(keys, results)}
+
+
+def _collect_journey_walk_specs(journeys, src, dst, src_lat, src_lon, dst_lat, dst_lon):
+    """
+    Gather every unique walk leg that needs an OSRM polyline:
+      * address pin -> first stop / last stop -> address pin
+      * inter-stop transfer walks inside RAPTOR legs
+    Returns (walk_specs dict, journey_meta list).
+    """
+    walk_specs: dict = {}
+    journey_meta: list = []
+
+    for journey in journeys:
+        legs = journey.get("legs") or []
+        if not legs:
+            journey_meta.append({"entry_key": None, "exit_key": None, "leg_keys": []})
+            continue
+
+        entry_key = exit_key = None
+        leg_keys: list = []
+
+        if src.is_coords:
+            entry_stop_id = legs[0]["from_stop_id"]
+            entry_stop = stops_cache.get(entry_stop_id)
+            if entry_stop:
+                entry_key = ("src", entry_stop_id)
+                walk_specs.setdefault(
+                    entry_key,
+                    (src_lat, src_lon, entry_stop.lat, entry_stop.lon),
+                )
+
+        if dst.is_coords:
+            exit_stop_id = legs[-1]["to_stop_id"]
+            exit_stop = stops_cache.get(exit_stop_id)
+            if exit_stop:
+                exit_key = ("dst", exit_stop_id)
+                walk_specs.setdefault(
+                    exit_key,
+                    (exit_stop.lat, exit_stop.lon, dst_lat, dst_lon),
+                )
+
+        for leg in legs:
+            if leg.get("type") != "walk":
+                continue
+            from_stop = stops_cache.get(leg["from_stop_id"])
+            to_stop = stops_cache.get(leg["to_stop_id"])
+            if not from_stop or not to_stop:
+                continue
+            leg_key = ("leg", leg["from_stop_id"], leg["to_stop_id"])
+            leg_keys.append(leg_key)
+            walk_specs.setdefault(
+                leg_key,
+                (from_stop.lat, from_stop.lon, to_stop.lat, to_stop.lon),
+            )
+
+        journey_meta.append({"entry_key": entry_key, "exit_key": exit_key, "leg_keys": leg_keys})
+
+    return walk_specs, journey_meta
+
+
+def _collect_stop_route_walk_specs(journeys):
+    """Walk specs for classic stop-to-stop /api/route (no address pins)."""
+    walk_specs: dict = {}
+    journey_leg_keys: list = []
+    for journey in journeys:
+        legs = journey.get("legs") or []
+        leg_keys: list = []
+        for leg in legs:
+            if leg.get("type") != "walk":
+                continue
+            from_stop = stops_cache.get(leg["from_stop_id"])
+            to_stop = stops_cache.get(leg["to_stop_id"])
+            if not from_stop or not to_stop:
+                continue
+            leg_key = ("leg", leg["from_stop_id"], leg["to_stop_id"])
+            leg_keys.append(leg_key)
+            walk_specs.setdefault(
+                leg_key,
+                (from_stop.lat, from_stop.lon, to_stop.lat, to_stop.lon),
+            )
+        journey_leg_keys.append(leg_keys)
+    return walk_specs, journey_leg_keys
+
+
+def _build_address_walk_step(
+    *,
+    from_label: str,
+    from_lat: float,
+    from_lon: float,
+    to_label: str,
+    to_lat: float,
+    to_lon: float,
+    departure_time_seconds: int,
+    walk_info: dict,
+    from_address: bool = True,
+    to_address: bool = False,
+    from_stop_id: Optional[str] = None,
+    to_stop_id: Optional[str] = None,
+) -> dict:
+    """
+    Build a Step-shaped dict for the walking leg between the user-pinned
+    address and the first/last transit stop. Mirrors `_build_step` so the
+    frontend can render it without special-casing.
+    """
+    arrival_time_seconds = int(departure_time_seconds + (walk_info["duration_s"] or 0))
+    return {
+        "FromStop": from_label,
+        "FromStopId": from_stop_id or "__ADDRESS__",
+        "FromStopCoords": {"lat": from_lat, "lon": from_lon},
+        "ToStop": to_label,
+        "ToStopId": to_stop_id or "__ADDRESS__",
+        "ToStopCoords": {"lat": to_lat, "lon": to_lon},
+        "DepartureTime": format_time(departure_time_seconds),
+        "ArrivalTime": format_time(arrival_time_seconds),
+        "Mode": "walk",
+        "RouteId": None,
+        "Shape": walk_info.get("shape") or [[from_lat, from_lon], [to_lat, to_lon]],
+        "WalkSource": walk_info.get("source", "osrm"),
+        "WalkDistanceMeters": float(walk_info.get("distance_m", 0.0)),
+        "IsAddressLeg": True,
+        "FromAddress": bool(from_address),
+        "ToAddress": bool(to_address),
+    }
+
+
 def _count_transfers_from_steps(steps: list) -> int:
-    """Transfers = number of transit/carpool legs minus one."""
     transit_legs = sum(1 for s in steps if s.get("RouteId"))
     return max(0, transit_legs - 1)
 
@@ -164,7 +307,6 @@ def _count_transfers_raw(legs: list) -> int:
 
 
 def _journey_signature(steps: list) -> tuple:
-    """Ordered leg signature — keeps distinct carpool boarding/alighting combos."""
     return tuple(
         (
             s.get("Mode") or "walk",
@@ -188,11 +330,6 @@ def _journey_sort_key(steps: list) -> tuple:
 
 
 def _finalize_journeys(journeys: list) -> list:
-    """
-    Apply transfer cap, dedupe by ordered leg pattern, and return up to
-    MAX_CARPOOL_JOURNEY_OPTIONS distinct carpool combinations plus all
-    qualifying pure-transit options.
-    """
     best_by_sig: dict = {}
     for steps in journeys:
         if not steps:
@@ -216,7 +353,6 @@ def _finalize_journeys(journeys: list) -> list:
 
 
 def _journey_is_acceptable(legs) -> bool:
-    """Reject journeys with back-to-back walks, long walks, or too many transfers."""
     if _count_transfers_raw(legs) > CONFIG.MAX_TRANSFERS:
         return False
     for i in range(len(legs) - 1):
@@ -233,18 +369,36 @@ def _journey_is_acceptable(legs) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Endpoints
+# Status / data endpoints
 # --------------------------------------------------------------------------- #
 @app.get("/api/status")
 async def get_status():
-    now = datetime.now(CALIF_TZ)
+    now = CONFIG.now_california()
+    win_start, win_end = CONFIG.window_bounds()
     return {
         "server_time": now.strftime("%H:%M:%S"),
+        "california_date": CONFIG.today_california().isoformat(),
+        "california_datetime": now.strftime("%Y-%m-%d %H:%M:%S %Z"),
         "search_window": CONFIG.window_label(),
+        "window_anchor": CONFIG.anchor_time_label(),
+        "window_start_sec": win_start,
+        "window_end_sec": win_end,
+        "window_filters_by": "journey_start_time",
         "leave_now": CONFIG.LEAVE_NOW,
+        "search_departure": CONFIG.anchor_time_label() if not CONFIG.LEAVE_NOW else None,
+        "search_departure_fixed": not CONFIG.LEAVE_NOW,
         "data_loaded": data_loaded,
         "max_transfers": CONFIG.MAX_TRANSFERS,
+        "max_rounds": CONFIG.effective_max_rounds(),
         "max_carpool_options": CONFIG.MAX_CARPOOL_JOURNEY_OPTIONS,
+        "address_search_enabled": True,
+        "nearest_stops_k": CONFIG.NEAREST_STOPS_K,
+        "nearest_stops_max_radius_m": CONFIG.NEAREST_STOPS_MAX_RADIUS_M,
+        "nearest_stops_tiers_m": CONFIG.nearest_stops_tiers(),
+        "early_stop_first_journey": CONFIG.EARLY_STOP_FIRST_JOURNEY,
+        "early_stop_extra_rounds": CONFIG.EARLY_STOP_EXTRA_ROUNDS,
+        "places_enabled": geocoding.geocoding_available(),
+        "service_day_filter": CONFIG.SERVICE_DAY_FILTER,
     }
 
 
@@ -263,13 +417,14 @@ async def get_all_stops():
     return {"type": "FeatureCollection", "features": features}
 
 
+# --------------------------------------------------------------------------- #
+# Classic stop-to-stop route (kept for back-compat with older callers)
+# --------------------------------------------------------------------------- #
 @app.get("/api/route")
 async def get_route(source: str, target: str, earliest_dep: str | None = None):
     if not router_instance:
         return JSONResponse({"error": "Router not initialized"}, status_code=503)
 
-    # Default: dynamic current-time anchored window from config.
-    # An explicit HH:MM:SS query param overrides it for ad-hoc searches.
     if earliest_dep:
         parts = earliest_dep.split(":")
         dep_seconds = int(parts[0]) * 3600 + int(parts[1]) * 60 + (int(parts[2]) if len(parts) > 2 else 0)
@@ -282,26 +437,44 @@ async def get_route(source: str, target: str, earliest_dep: str | None = None):
         )
 
     formatted = []
-    for journey in result["journeys"]:
+    walk_specs, journey_leg_keys = _collect_stop_route_walk_specs(result["journeys"])
+    walk_results = await _batch_walk_geometries(walk_specs)
+
+    for journey, leg_keys in zip(result["journeys"], journey_leg_keys):
         legs = journey["legs"]
         if not _journey_is_acceptable(legs):
             continue
-        steps = [s for s in (_build_step(leg) for leg in legs) if s]
+        steps = []
+        for leg in legs:
+            step = _build_step(leg)
+            if not step:
+                continue
+            if leg.get("type") == "walk":
+                leg_key = ("leg", leg["from_stop_id"], leg["to_stop_id"])
+                if leg_key in walk_results:
+                    _enrich_walk_step(step, walk_results[leg_key])
+            steps.append(step)
         if steps:
             formatted.append(steps)
     return _finalize_journeys(formatted)
 
 
 # --------------------------------------------------------------------------- #
-# Carpool endpoints
+# Universal route-by-coords endpoint (handles all four cases)
 # --------------------------------------------------------------------------- #
-class CarpoolOfferBody(BaseModel):
-    origin_stop_id: str
-    destination_stop_id: str
-    departure_time: str          # "HH:MM" or "HH:MM:SS"
-    seats: int | None = None
-    corridor_buffer_m: float | None = None
-    max_corridor_stops: int | None = None
+class EndpointModel(BaseModel):
+    stop_id: Optional[str] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    address: Optional[str] = None
+
+
+class RouteByCoordsBody(BaseModel):
+    source: EndpointModel
+    target: EndpointModel
+    earliest_dep: Optional[str] = None  # "HH:MM" or "HH:MM:SS"
+    nearest_k: Optional[int] = None
+    nearest_radius_m: Optional[float] = None
 
 
 def _parse_hms(value: str) -> int:
@@ -310,6 +483,224 @@ def _parse_hms(value: str) -> int:
     m = int(parts[1]) if len(parts) > 1 else 0
     s = int(parts[2]) if len(parts) > 2 else 0
     return h * 3600 + m * 60 + s
+
+
+def _endpoint_pin_coords(ep: EndPoint) -> Tuple[float, float, str]:
+    """Return (lat, lon, label) for an address pin (coords endpoint)."""
+    if ep.kind == "stop":
+        s = stops_cache.get(ep.stop_id)
+        return (s.lat, s.lon, s.name) if s else (0.0, 0.0, ep.stop_id or "")
+    return (ep.lat, ep.lon, ep.address or f"{ep.lat:.5f}, {ep.lon:.5f}")
+
+
+@app.post("/api/route-by-coords")
+async def route_by_coords(body: RouteByCoordsBody):
+    if not router_instance:
+        return JSONResponse({"error": "Router not initialized"}, status_code=503)
+
+    try:
+        src = EndPoint.from_dict(body.source.model_dump(exclude_none=True))
+        dst = EndPoint.from_dict(body.target.model_dump(exclude_none=True))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    if src.kind == "stop" and dst.kind == "stop" and src.stop_id == dst.stop_id:
+        return JSONResponse({"error": "Source and destination are the same stop"},
+                            status_code=400)
+
+    # Build per-endpoint seed dicts (single stop or K nearest stops).
+    try:
+        source_seeds = build_seeds(src, router_instance,
+                                   k=body.nearest_k, max_radius_m=body.nearest_radius_m)
+        target_seeds = build_seeds(dst, router_instance,
+                                   k=body.nearest_k, max_radius_m=body.nearest_radius_m)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    if not source_seeds:
+        return JSONResponse({
+            "error": "No transit stops within walking distance of source. "
+                     "Try widening nearest_radius_m or picking a different pin."
+        }, status_code=400)
+    if not target_seeds:
+        return JSONResponse({
+            "error": "No transit stops within walking distance of destination. "
+                     "Try widening nearest_radius_m or picking a different pin."
+        }, status_code=400)
+
+    dep_seconds = _parse_hms(body.earliest_dep) if body.earliest_dep else None
+
+    result = await asyncio.to_thread(
+        router_instance.query_by_coords,
+        source_seeds, target_seeds, dep_seconds,
+    )
+
+    src_lat, src_lon, src_label = _endpoint_pin_coords(src)
+    dst_lat, dst_lon, dst_label = _endpoint_pin_coords(dst)
+
+    walk_specs, journey_meta = _collect_journey_walk_specs(
+        result["journeys"], src, dst, src_lat, src_lon, dst_lat, dst_lon,
+    )
+    walk_results = await _batch_walk_geometries(walk_specs)
+
+    # Build the final journey list with OSRM road polylines on every walk leg.
+    formatted: List[list] = []
+    for journey, meta in zip(result["journeys"], journey_meta):
+        legs = journey["legs"]
+        if not _journey_is_acceptable(legs):
+            continue
+        steps = []
+        for leg in legs:
+            step = _build_step(leg)
+            if not step:
+                continue
+            if leg.get("type") == "walk":
+                leg_key = ("leg", leg["from_stop_id"], leg["to_stop_id"])
+                if leg_key in walk_results:
+                    _enrich_walk_step(step, walk_results[leg_key])
+            steps.append(step)
+        if not steps:
+            continue
+
+        entry_key = meta["entry_key"]
+        exit_key = meta["exit_key"]
+
+        # Prepend the walk from the source-address pin to the first stop.
+        if entry_key and entry_key in walk_results:
+            entry_stop_id = entry_key[1]
+            entry_stop = stops_cache.get(entry_stop_id)
+            if entry_stop:
+                walk_info = walk_results[entry_key]
+                first_dep_str = steps[0]["DepartureTime"]
+                first_dep_sec = _parse_hms(first_dep_str)
+                # Keep timeline aligned with RAPTOR (seeds use haversine walk seconds).
+                seed_walk = int(source_seeds.get(entry_stop_id, walk_info["duration_s"]))
+                walk_dur = max(int(walk_info["duration_s"]), seed_walk)
+                walk_start_sec = first_dep_sec - walk_dur
+                walk_info_display = {**walk_info, "duration_s": float(walk_dur)}
+                steps.insert(0, _build_address_walk_step(
+                    from_label=src_label, from_lat=src_lat, from_lon=src_lon,
+                    to_label=entry_stop.name, to_lat=entry_stop.lat, to_lon=entry_stop.lon,
+                    departure_time_seconds=walk_start_sec,
+                    walk_info=walk_info_display,
+                    from_address=True, to_address=False,
+                    to_stop_id=entry_stop_id,
+                ))
+
+        # Append the walk from the last stop to the destination-address pin.
+        if exit_key and exit_key in walk_results:
+            exit_stop_id = exit_key[1]
+            exit_stop = stops_cache.get(exit_stop_id)
+            if exit_stop:
+                walk_info = walk_results[exit_key]
+                last_arr_str = steps[-1]["ArrivalTime"]
+                last_arr_sec = _parse_hms(last_arr_str)
+                seed_walk = int(target_seeds.get(exit_stop_id, walk_info["duration_s"]))
+                walk_dur = max(int(walk_info["duration_s"]), seed_walk)
+                walk_info_display = {**walk_info, "duration_s": float(walk_dur)}
+                steps.append(_build_address_walk_step(
+                    from_label=exit_stop.name, from_lat=exit_stop.lat, from_lon=exit_stop.lon,
+                    to_label=dst_label, to_lat=dst_lat, to_lon=dst_lon,
+                    departure_time_seconds=last_arr_sec,
+                    walk_info=walk_info_display,
+                    from_address=False, to_address=True,
+                    from_stop_id=exit_stop_id,
+                ))
+
+        formatted.append(steps)
+
+    return {
+        "source": {
+            "kind": src.kind,
+            "label": src_label,
+            "lat": src_lat,
+            "lon": src_lon,
+            "stop_id": src.stop_id,
+        },
+        "target": {
+            "kind": dst.kind,
+            "label": dst_label,
+            "lat": dst_lat,
+            "lon": dst_lon,
+            "stop_id": dst.stop_id,
+        },
+        "journeys": _finalize_journeys(formatted),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Google Places proxy endpoints
+# --------------------------------------------------------------------------- #
+class PlacesAutocompleteBody(BaseModel):
+    input: str
+    session_token: Optional[str] = None
+    limit: Optional[int] = 8
+
+
+class PlacesDetailsBody(BaseModel):
+    place_id: str
+    session_token: Optional[str] = None
+
+
+@app.post("/api/places/autocomplete")
+async def places_autocomplete(body: PlacesAutocompleteBody):
+    try:
+        suggestions = await geocoding.autocomplete(
+            body.input,
+            session_token=body.session_token,
+            limit=body.limit or 8,
+        )
+        return {"suggestions": suggestions}
+    except geocoding.GeocodingError as exc:
+        return JSONResponse({"error": str(exc), "suggestions": []}, status_code=502)
+
+
+@app.post("/api/places/details")
+async def places_details(body: PlacesDetailsBody):
+    try:
+        details = await geocoding.place_details(body.place_id, session_token=body.session_token)
+        return details
+    except geocoding.GeocodingError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=502)
+
+
+class PlacesGeocodeBody(BaseModel):
+    address: str
+
+
+@app.post("/api/places/geocode")
+async def places_geocode(body: PlacesGeocodeBody):
+    """Forward-geocode a typed address string to lat/lon (classic Geocoding API)."""
+    try:
+        return await geocoding.forward_geocode(body.address)
+    except geocoding.GeocodingError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=502)
+
+
+class ReverseGeocodeBody(BaseModel):
+    lat: float
+    lon: float
+
+
+@app.post("/api/places/reverse")
+async def places_reverse(body: ReverseGeocodeBody):
+    try:
+        address = await geocoding.reverse_geocode(body.lat, body.lon)
+        return {"address": address}
+    except geocoding.GeocodingError as exc:
+        return JSONResponse({"error": str(exc), "address": None}, status_code=502)
+
+
+# --------------------------------------------------------------------------- #
+# Carpool endpoints (unchanged)
+# --------------------------------------------------------------------------- #
+class CarpoolOfferBody(BaseModel):
+    origin_stop_id: str
+    destination_stop_id: str
+    departure_time: str
+    seats: int | None = None
+    corridor_buffer_m: float | None = None
+    max_corridor_stops: int | None = None
 
 
 @app.get("/api/carpool/rides")
@@ -370,4 +761,11 @@ async def health():
 
 
 if __name__ == "__main__":
-    uvicorn.run("server:socket_app", host=CONFIG.HOST, port=CONFIG.PORT, reload=True)
+    import os
+    reload = os.environ.get("RAPTOR_RELOAD", "false").strip().lower() in ("1", "true", "yes")
+    uvicorn.run(
+        "server:socket_app",
+        host=CONFIG.HOST,
+        port=CONFIG.PORT,
+        reload=reload,
+    )

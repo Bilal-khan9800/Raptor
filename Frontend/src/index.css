@@ -741,3 +741,247 @@ label {
   border: 1px solid rgba(255, 255, 255, 0.1) !important;
   box-shadow: 0 20px 50px rgba(0,0,0,0.5) !important;
 }
+
+/* ============================================================== */
+/* Endpoint picker — mode toggle, address input + autocomplete   */
+/* ============================================================== */
+.endpoint-picker { position: relative; }
+.endpoint-picker.dropdown-open-parent,
+.endpoint-picker:focus-within {
+  z-index: 200;
+}
+
+.address-input-wrap {
+  position: relative;
+  width: 100%;
+}
+.address-input-wrap.dropdown-open {
+  z-index: 300;
+}
+.endpoint-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  gap: 12px;
+}
+.endpoint-header label { margin: 0; }
+
+.mode-toggle {
+  display: inline-flex;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 3px;
+  gap: 2px;
+}
+.mode-btn {
+  background: transparent;
+  border: none;
+  color: #888;
+  padding: 5px 12px;
+  font-size: 0.65rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  border-radius: 7px;
+  transition: all 0.18s ease;
+  font-family: inherit;
+}
+.mode-btn:hover { color: #ccc; }
+.mode-btn.active {
+  background: linear-gradient(135deg, #00f2fe 0%, #4facfe 100%);
+  color: #061525;
+  box-shadow: 0 4px 14px rgba(79, 172, 254, 0.35);
+}
+
+.stop-input-wrap {
+  position: relative;
+  border-radius: 14px;
+  transition: box-shadow 0.2s ease;
+}
+.stop-input-wrap.focused {
+  box-shadow: 0 0 0 2px rgba(79, 172, 254, 0.45);
+  border-radius: 14px;
+}
+
+.address-input-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.address-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  width: 100%;
+}
+
+.address-input-shell {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  padding: 0 16px;
+  transition: all 0.25s ease;
+}
+.address-input-shell:focus-within {
+  border-color: rgba(79, 172, 254, 0.55);
+  background: rgba(79, 172, 254, 0.06);
+  box-shadow: 0 0 0 3px rgba(79, 172, 254, 0.12);
+}
+
+.address-icon {
+  color: #4facfe;
+  margin-right: 10px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.address-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #eee;
+  font-family: inherit;
+  font-size: 0.9rem;
+  padding: 14px 0;
+  min-width: 0;
+}
+.address-input::placeholder { color: #555; }
+
+.address-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(79, 172, 254, 0.25);
+  border-top-color: #4facfe;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  margin-left: 8px;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.geolocate-btn {
+  flex-shrink: 0;
+  width: 48px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  color: #4facfe;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s ease;
+}
+.geolocate-btn:hover {
+  background: rgba(79, 172, 254, 0.1);
+  border-color: rgba(79, 172, 254, 0.5);
+  color: #00f2fe;
+  transform: scale(1.04);
+}
+.geolocate-btn:active { transform: scale(0.96); }
+
+.address-coords {
+  margin-top: 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.65rem;
+  color: #888;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  letter-spacing: 0.02em;
+}
+.coord-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #4facfe;
+  box-shadow: 0 0 6px rgba(79, 172, 254, 0.7);
+  flex-shrink: 0;
+}
+.coord-dot.resolved {
+  background: #38ef7d;
+  box-shadow: 0 0 6px rgba(56, 239, 125, 0.7);
+}
+
+.address-error {
+  margin-top: 8px;
+  padding: 8px 10px;
+  font-size: 0.72rem;
+  color: #ff8080;
+  background: rgba(255, 80, 80, 0.08);
+  border: 1px solid rgba(255, 80, 80, 0.25);
+  border-radius: 8px;
+  line-height: 1.35;
+}
+
+.address-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  margin-top: 6px;
+  background: rgba(15, 15, 18, 0.98);
+  backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid rgba(79, 172, 254, 0.25);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.85);
+  z-index: 500;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.addr-suggest {
+  padding: 11px 16px;
+  cursor: pointer;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+  transition: background 0.12s ease;
+}
+.addr-suggest:last-child { border-bottom: none; }
+.addr-suggest:hover, .addr-suggest.active {
+  background: rgba(79, 172, 254, 0.1);
+}
+.addr-primary {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: #eee;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.addr-secondary {
+  font-size: 0.7rem;
+  color: #777;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ============================================================== */
+/* Address pin marker (custom Mapbox marker)                      */
+/* ============================================================== */
+.address-pin {
+  cursor: pointer;
+  filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.5));
+  transition: transform 0.25s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+}
+.address-pin:hover { transform: scale(1.1) translateY(-2px); }
+.address-pin svg { display: block; }
+
+/* ============================================================== */
+/* Address-walk leg line (orange dashed) — distinct from in-network walks */
+/* ============================================================== */
+.leg-line-visual.address-walk {
+  background-image: linear-gradient(rgba(255, 179, 71, 0.7) 33%, rgba(255, 179, 71, 0) 0%);
+  background-position: center;
+  background-size: 2px 6px;
+  background-repeat: repeat-y;
+}

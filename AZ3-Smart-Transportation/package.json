@@ -10,6 +10,7 @@
   "dev": "npx kill-port 4000 && nodemon",
   "raptor:start": "cd raptor-backend && python server.py",
   "raptor:download-gtfs": "cd raptor-backend && python data_downloader.py",
+  "start:all": "powershell -ExecutionPolicy Bypass -File scripts/start-all.ps1",
   "build": "npm i & rimraf dist\\public & mkdir dist\\public & rimraf dist\\server & mkdir dist\\server & tsc & xcopy src\\util\\documentation dist\\server\\util\\documentation /E /I /Y & if exist src\\util\\globalConfig.json xcopy src\\util\\globalConfig.json dist\\server\\util\\ /Y",
   "build:app:local": "npm run build & cd frontend-vite & npm run build:local & cd ..",
   "build:app:production": "npm audit fix & npm run build & cd frontend-vite & npm run build:production & cd .."

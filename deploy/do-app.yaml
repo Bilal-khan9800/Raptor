@@ -1,0 +1,46 @@
+# DigitalOcean App Platform spec (import in DO dashboard → Apps → Create → App Spec)
+# Requires repo pushed to GitHub/GitLab. Adjust repo/branch below.
+#
+# Recommended instance: professional-xs (2 GB RAM) — GTFS load needs ~500 MB+.
+
+name: raptor-api
+region: sfo
+
+services:
+  - name: raptor-api
+    dockerfile_path: deploy/Dockerfile
+    source_dir: /
+    github:
+      repo: YOUR_ORG/YOUR_REPO
+      branch: main
+      deploy_on_push: true
+    http_port: 8080
+    instance_count: 1
+    instance_size_slug: professional-xs
+    health_check:
+      http_path: /health
+      initial_delay_seconds: 120
+      period_seconds: 30
+      timeout_seconds: 10
+    envs:
+      - key: RAPTOR_DATA_DIR
+        value: /app/gtfs_data
+      - key: RAPTOR_HOST
+        value: "0.0.0.0"
+      - key: RAPTOR_PORT
+        value: "8080"
+      - key: RAPTOR_RELOAD
+        value: "false"
+      - key: RAPTOR_CORS_ORIGINS
+        value: "*"
+      - key: OSRM_DRIVING_URL
+        value: https://osrm-driving.az3tech.com
+      - key: OSRM_WALKING_URL
+        value: https://osrm-walking.az3tech.com
+      - key: GOOGLE_MAPS_API_KEY
+        scope: RUN_TIME
+        type: SECRET
+      - key: RAPTOR_LEAVE_NOW
+        value: "false"
+      - key: RAPTOR_DEFAULT_DEPARTURE
+        value: "17:00:00"

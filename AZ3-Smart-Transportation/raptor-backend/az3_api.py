@@ -42,17 +42,20 @@ class Az3SearchBody(BaseModel):
     target_lat: float | None = None
     target_lon: float | None = None
     departure_time: str = Field(..., description="HH:MM:SS departure anchor")
-    window_before_sec: int = 3600
-    window_after_sec: int = 3600
-    max_results: int = 30
+    window_before_sec: int = CONFIG.AZ3_DEFAULT_WINDOW_BEFORE_SEC
+    window_after_sec: int = CONFIG.AZ3_DEFAULT_WINDOW_AFTER_SEC
+    max_results: int = 50
 
 
-def _nearest_stops(stops_cache: dict, lat: float, lon: float, limit: int = 5, max_walk_m: float | None = None):
-    max_walk_m = max_walk_m if max_walk_m is not None else CONFIG.MAX_WALK_DISTANCE_M
+def _nearest_stops(router, stops_cache: dict, lat: float, lon: float, limit: int = 5, max_walk_m: float | None = None):
+    """Spatial-index nearest stops (fast); falls back to linear scan if needed."""
+    if router is not None and hasattr(router, "find_nearest_stops"):
+        return router.find_nearest_stops(lat, lon, limit=limit, max_walk_m=max_walk_m)
+    max_walk_m = max_walk_m if max_walk_m is not None else CONFIG.AZ3_ADDRESS_STOP_SEARCH_M
     ranked: list[tuple[float, str, Any]] = []
     for sid, stop in stops_cache.items():
         dist_m = haversine(lat, lon, stop.lat, stop.lon) * 1000.0
-        if dist_m <= max_walk_m * 2:
+        if dist_m <= max_walk_m:
             ranked.append((dist_m, sid, stop))
     ranked.sort(key=lambda x: x[0])
     out = []
@@ -88,11 +91,36 @@ def _journey_is_acceptable(legs) -> bool:
     return True
 
 
+def _slice_shape(shape_pts, from_lat, from_lon, to_lat, to_lon):
+    """Extract sub-polyline between two stops on a GTFS/OSRM shape (lat, lon) points."""
+    if not shape_pts or len(shape_pts) < 2:
+        return [[from_lat, from_lon], [to_lat, to_lon]]
+
+    def nearest_idx(lat, lon, lo=0, hi=None):
+        hi = hi if hi is not None else len(shape_pts)
+        best_i, best_d = lo, float("inf")
+        for i in range(lo, hi):
+            d = (shape_pts[i][0] - lat) ** 2 + (shape_pts[i][1] - lon) ** 2
+            if d < best_d:
+                best_d, best_i = d, i
+        return best_i
+
+    s = nearest_idx(from_lat, from_lon)
+    e = nearest_idx(to_lat, to_lon, lo=s)
+    if e < s:
+        s, e = e, s
+    inner = shape_pts[s : e + 1]
+    if len(inner) < 2:
+        return [[from_lat, from_lon], [to_lat, to_lon]]
+    return [[from_lat, from_lon], *inner[1:-1], [to_lat, to_lon]]
+
+
 def register_az3_routes(
     app,
     *,
     get_router: Callable[[], Any],
     get_stops: Callable[[], dict],
+    get_shapes: Callable[[], dict],
     get_data_loaded: Callable[[], bool],
 ):
     """Attach AZ3 routes; accessors read live router state from server.py."""
@@ -109,12 +137,13 @@ def register_az3_routes(
     @router.get("/nearest-stops")
     async def nearest_stops(lat: float, lon: float, limit: int = 5, max_walk_m: float | None = None):
         stops_cache = get_stops()
+        router_instance = get_router()
         if not stops_cache:
             return JSONResponse(
                 {"error": "Stops not loaded yet"},
                 status_code=503,
             )
-        return {"stops": _nearest_stops(stops_cache, lat, lon, limit=limit, max_walk_m=max_walk_m)}
+        return {"stops": _nearest_stops(router_instance, stops_cache, lat, lon, limit=limit, max_walk_m=max_walk_m)}
 
     @router.get("/stop/{stop_id}")
     async def get_stop(stop_id: str):
@@ -133,6 +162,38 @@ def register_az3_routes(
             "lon": stop.lon,
         }
 
+    @router.get("/leg-geometry")
+    async def leg_geometry(
+        from_stop_id: str,
+        to_stop_id: str,
+        shape_id: str | None = None,
+    ):
+        """Return [lon, lat] coordinates for one transit leg (shape slice or stop-to-stop)."""
+        stops_cache = get_stops()
+        shapes_cache = get_shapes()
+        from_stop = stops_cache.get(from_stop_id)
+        to_stop = stops_cache.get(to_stop_id)
+        if not from_stop or not to_stop:
+            return JSONResponse({"error": "Stop not found"}, status_code=404)
+
+        shape_pts = shapes_cache.get(shape_id) if shape_id else None
+        if shape_pts:
+            lat_lon_pts = _slice_shape(
+                shape_pts,
+                from_stop.lat,
+                from_stop.lon,
+                to_stop.lat,
+                to_stop.lon,
+            )
+        else:
+            lat_lon_pts = [
+                [from_stop.lat, from_stop.lon],
+                [to_stop.lat, to_stop.lon],
+            ]
+
+        coordinates = [[pt[1], pt[0]] for pt in lat_lon_pts]
+        return {"coordinates": coordinates}
+
     @router.post("/search")
     async def az3_search(body: Az3SearchBody):
         router_instance = get_router()
@@ -144,11 +205,11 @@ def register_az3_routes(
         target = body.target_stop_id
 
         if not source and body.source_lat is not None and body.source_lon is not None:
-            nearest = _nearest_stops(stops_cache, body.source_lat, body.source_lon, limit=1)
+            nearest = _nearest_stops(router_instance, stops_cache, body.source_lat, body.source_lon, limit=1)
             source = nearest[0]["stop_id"] if nearest else None
 
         if not target and body.target_lat is not None and body.target_lon is not None:
-            nearest = _nearest_stops(stops_cache, body.target_lat, body.target_lon, limit=1)
+            nearest = _nearest_stops(router_instance, stops_cache, body.target_lat, body.target_lon, limit=1)
             target = nearest[0]["stop_id"] if nearest else None
 
         if not source or not target:

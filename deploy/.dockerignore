@@ -1,0 +1,9 @@
+Frontend/
+**/__pycache__
+**/*.pyc
+**/.env
+backend/.env
+backend/carpool_rides.json
+.git
+*.md
+deploy/_*

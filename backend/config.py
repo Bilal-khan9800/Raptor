@@ -21,9 +21,26 @@ CALIF_TZ = timezone("America/Los_Angeles")
 # Minimal .env loader (no python-dotenv dependency required)
 # --------------------------------------------------------------------------- #
 def _load_dotenv() -> None:
+    """
+    Read backend/.env into os.environ.
+
+    Behaviour:
+      * In DEV (default) the .env file OVERRIDES any value already present in
+        the shell environment. This makes "edit .env -> restart" the obvious,
+        always-works dev loop (otherwise a stale shell variable from a
+        previous run silently shadows the new .env value, which is exactly
+        the trap we hit before).
+      * To restore strict-production "env-vars win" semantics, set
+        RAPTOR_ENV_FILE_OVERRIDES=false in the real environment BEFORE
+        importing config.
+    """
     env_path = os.path.join(os.path.dirname(__file__), ".env")
     if not os.path.exists(env_path):
         return
+
+    override = os.environ.get("RAPTOR_ENV_FILE_OVERRIDES", "true").strip().lower() \
+        in ("1", "true", "yes", "on")
+
     try:
         with open(env_path, encoding="utf-8") as fh:
             for line in fh:
@@ -32,8 +49,8 @@ def _load_dotenv() -> None:
                     continue
                 key, _, value = line.partition("=")
                 key, value = key.strip(), value.strip().strip('"').strip("'")
-                # Do not clobber values already present in the real environment.
-                os.environ.setdefault(key, value)
+                if override or key not in os.environ:
+                    os.environ[key] = value
     except Exception as exc:  # pragma: no cover - defensive
         print(f"[config] Failed to read .env: {exc}")
 
@@ -119,18 +136,19 @@ class Config:
     DEFAULT_DEPARTURE: str = _get_str("RAPTOR_DEFAULT_DEPARTURE", "21:00:00")
 
     # ----- Dynamic time window (search-space reduction) ------------------- #
-    # Range RAPTOR only enumerates source departures inside
-    #   [now - BEFORE, now + AFTER].
-    # Benchmark summary (see README/report):
-    #   90m / 3h  -> best balance of speed vs route quality  (DEFAULT)
-    #   2h  / 4h  -> slightly better coverage, ~30% slower
-    #   3h  / 6h  -> diminishing returns, ~2x slower
-    TIME_WINDOW_BEFORE_SEC: int = _get_int("RAPTOR_WINDOW_BEFORE_SEC", 90 * 60)
-    TIME_WINDOW_AFTER_SEC: int = _get_int("RAPTOR_WINDOW_AFTER_SEC", 180 * 60)
+    # Range RAPTOR enumerates journeys whose FIRST transit departure falls in:
+    #   [anchor - BEFORE, anchor + AFTER]
+    # where anchor = current California time floored to the hour when
+    # ROUND_DOWN_TO_HOUR=true.
+    #
+    # Example (BEFORE=1h, AFTER=2h, now=12:15 PT):
+    #   anchor 12:00 -> window 11:00 - 14:00 (3-hour window).
+    # Only journey START times are filtered; arrival/end time is ignored.
+    TIME_WINDOW_BEFORE_SEC: int = _get_int("RAPTOR_WINDOW_BEFORE_SEC", 3600)   # 1 hour
+    TIME_WINDOW_AFTER_SEC: int = _get_int("RAPTOR_WINDOW_AFTER_SEC", 7200)     # 2 hours
 
-    # Anchor the window on the current time floored to the hour, then apply
-    # BEFORE/AFTER around that rounded hour. Example (BEFORE=1h, AFTER=4h):
-    #   now 12:20 -> anchor 12:00 -> window 11:00 - 16:00.
+    # Anchor the window on California time floored to the hour, then apply
+    # BEFORE/AFTER around that anchor (not around raw now).
     ROUND_DOWN_TO_HOUR: bool = _get_bool("RAPTOR_ROUND_DOWN_TO_HOUR", True)
 
     # Cap on distinct source departures evaluated per query (Range RAPTOR is
@@ -148,9 +166,23 @@ class Config:
     # ----- RAPTOR core ---------------------------------------------------- #
     # Hard cap on vehicle changes (train <-> carpool <-> train). Walks do not
     # count as transfers. 2 transfers => at most 3 transit legs per journey.
-    MAX_TRANSFERS: int = _get_int("RAPTOR_MAX_TRANSFERS", 2)
-    MAX_ROUNDS: int = _get_int("RAPTOR_MAX_ROUNDS", 8)          # upper bound on RAPTOR rounds
+    # We keep the cap high (any reachable journey beats no journey at all)
+    # and rely on EARLY_STOP_FIRST_JOURNEY to terminate as soon as the
+    # destination is reached so longer multi-transfer scans are skipped.
+    MAX_TRANSFERS: int = _get_int("RAPTOR_MAX_TRANSFERS", 20)
+    MAX_ROUNDS: int = _get_int("RAPTOR_MAX_ROUNDS", 22)          # upper bound on RAPTOR rounds
     TRANSFER_BUFFER_SEC: int = _get_int("RAPTOR_TRANSFER_BUFFER_SEC", 120)
+
+    # Per-departure round termination: as soon as ANY journey to ANY target
+    # seed is found at round k, skip rounds k+1..MAX_ROUNDS for that departure.
+    # The user explicitly prefers fewer-transfer journeys even if a deeper
+    # search might find a faster one (and the rounds we skip are the slow part
+    # of RAPTOR). Disable to get the strict Pareto-optimal multi-round sweep.
+    EARLY_STOP_FIRST_JOURNEY: bool = _get_bool("RAPTOR_EARLY_STOP_FIRST_JOURNEY", True)
+    # Optional safety buffer: keep scanning this many extra rounds after the
+    # first journey is found (catches the occasional faster-but-deeper option
+    # without blowing up the search). 0 = strict early stop.
+    EARLY_STOP_EXTRA_ROUNDS: int = _get_int("RAPTOR_EARLY_STOP_EXTRA_ROUNDS", 0)
 
     # How many distinct carpool+transit combination journeys to return.
     MAX_CARPOOL_JOURNEY_OPTIONS: int = _get_int("RAPTOR_MAX_CARPOOL_OPTIONS", 3)
@@ -168,7 +200,56 @@ class Config:
     WALK_SPEED_MPS: float = _get_float("RAPTOR_WALK_SPEED_MPS", 1.1)        # ~4 km/h
     MAX_WALK_DISTANCE_M: float = _get_float("RAPTOR_MAX_WALK_DISTANCE_M", 800.0)
     # Reject journeys containing a single walking leg longer than this.
-    MAX_WALK_LEG_SEC: int = _get_int("RAPTOR_MAX_WALK_LEG_SEC", 600)
+    MAX_WALK_LEG_SEC: int = _get_int("RAPTOR_MAX_WALK_LEG_SEC", 900)
+
+    # ----- Address / coordinate-based queries ---------------------------- #
+    # When the user pins an address, RAPTOR seeds at the K nearest stops
+    # within NEAREST_STOPS_MAX_RADIUS_M and (later) walks the road network
+    # to the chosen entry stop via OSRM.
+    #
+    # We INTENTIONALLY allow very long pin->stop walks (up to ~25 mi / 40 km)
+    # so that an address with no nearby transit can still seed the search.
+    # The Pareto filter prefers short-walk journeys when they exist; the long
+    # walks only "win" when no closer option leads anywhere — exactly the
+    # graph-DB behaviour the user is matching.
+    NEAREST_STOPS_K: int = _get_int("RAPTOR_NEAREST_STOPS_K", 12)
+    NEAREST_STOPS_MAX_RADIUS_M: float = _get_float("RAPTOR_NEAREST_STOPS_MAX_RADIUS_M", 40000.0)
+    # Progressive radius tiers (metres). build_seeds() tries each tier in turn
+    # and stops at the first tier that returns >= K stops — keeps dense-urban
+    # queries fast while still letting sparse rural pins reach far stations.
+    # Comma-separated string of integers (metres), ascending.
+    NEAREST_STOPS_TIERS_M: str = _get_str(
+        "RAPTOR_NEAREST_STOPS_TIERS_M",
+        "1200,2500,5000,10000,20000,40000",
+    )
+    # Use OSRM walking profile (if available) to compute the actual walking
+    # polyline / duration between the pin and entry/exit stops. Falls back to
+    # straight-line + WALK_SPEED_MPS otherwise.
+    ADDRESS_OSRM_WALK_ENABLED: bool = _get_bool("RAPTOR_ADDRESS_OSRM_WALK_ENABLED", True)
+
+    @classmethod
+    def nearest_stops_tiers(cls) -> list:
+        """Parsed ascending tier list, capped by NEAREST_STOPS_MAX_RADIUS_M."""
+        try:
+            raw = [float(x.strip()) for x in cls.NEAREST_STOPS_TIERS_M.split(",") if x.strip()]
+        except ValueError:
+            raw = [1200.0, 2500.0, 5000.0, 10000.0, 20000.0, 40000.0]
+        cap = cls.NEAREST_STOPS_MAX_RADIUS_M
+        tiers = sorted({min(r, cap) for r in raw if r > 0})
+        if not tiers:
+            return [cap]
+        if tiers[-1] < cap:
+            tiers.append(cap)
+        return tiers
+
+    # ----- Google Places (address autocomplete proxy) -------------------- #
+    GOOGLE_MAPS_API_KEY: str = _get_str("GOOGLE_MAPS_API_KEY", "")
+    # Bias autocomplete to the GTFS feed region. SF Bay Area defaults.
+    PLACES_BIAS_LAT: float = _get_float("RAPTOR_PLACES_BIAS_LAT", 37.7749)
+    PLACES_BIAS_LON: float = _get_float("RAPTOR_PLACES_BIAS_LON", -122.4194)
+    PLACES_BIAS_RADIUS_M: float = _get_float("RAPTOR_PLACES_BIAS_RADIUS_M", 100000.0)
+    PLACES_REGION_CODE: str = _get_str("RAPTOR_PLACES_REGION_CODE", "us")
+    PLACES_LANGUAGE_CODE: str = _get_str("RAPTOR_PLACES_LANGUAGE_CODE", "en")
 
     # ----- Service-day filtering ----------------------------------------- #
     SERVICE_DAY_FILTER: bool = _get_bool("RAPTOR_SERVICE_DAY_FILTER", True)
@@ -187,9 +268,32 @@ class Config:
     SECONDS_PER_DAY: int = 86400
 
     @staticmethod
+    def now_california() -> datetime:
+        """Current wall-clock time in America/Los_Angeles."""
+        return datetime.now(CALIF_TZ)
+
+    @classmethod
+    def today_california(cls) -> "date":
+        """Today's calendar date in California (used for GTFS service-day filtering)."""
+        from datetime import date
+        if cls.SERVICE_DATE:
+            parsed = cls._parse_service_date(cls.SERVICE_DATE)
+            if parsed is not None:
+                return parsed
+        return cls.now_california().date()
+
+    @staticmethod
+    def _parse_service_date(value: str):
+        from datetime import date
+        value = (value or "").strip()
+        if len(value) != 8 or not value.isdigit():
+            return None
+        return date(int(value[:4]), int(value[4:6]), int(value[6:8]))
+
+    @staticmethod
     def now_seconds() -> int:
         """Current California time expressed as seconds since midnight."""
-        now = datetime.now(CALIF_TZ)
+        now = Config.now_california()
         return now.hour * 3600 + now.minute * 60 + now.second
 
     @classmethod
@@ -224,7 +328,12 @@ class Config:
 
     @classmethod
     def window_bounds(cls) -> tuple:
-        """Return (win_start, win_end) in seconds since midnight (may wrap)."""
+        """
+        Return (win_start, win_end) in seconds since midnight.
+
+        Journeys are kept only when their first-leg departure time falls in
+        this inclusive range. End/arrival time is not used for filtering.
+        """
         if cls.TEST_FIXED_WINDOW_ENABLED:
             return (
                 cls._hms_to_seconds(cls.TEST_WINDOW_START),
@@ -234,8 +343,14 @@ class Config:
         return anchor - cls.TIME_WINDOW_BEFORE_SEC, anchor + cls.TIME_WINDOW_AFTER_SEC
 
     @classmethod
+    def anchor_time_label(cls) -> str:
+        """Human-readable rounded-hour anchor, e.g. '12:00'."""
+        anchor = cls.anchor_seconds() % cls.SECONDS_PER_DAY
+        return f"{anchor // 3600:02d}:{(anchor % 3600) // 60:02d}"
+
+    @classmethod
     def window_label(cls) -> str:
-        """Human-readable current search window, e.g. '11:00 - 16:00'."""
+        """Human-readable departure search window, e.g. '11:00 - 14:00'."""
         start, end = cls.window_bounds()
 
         def fmt(sec: int) -> str:

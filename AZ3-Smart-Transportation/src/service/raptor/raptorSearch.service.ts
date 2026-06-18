@@ -8,6 +8,12 @@ import {
     RaptorStationMatrixInput,
     RaptorStationMatrixResult,
     RAPTOR_NEAREST_STATION_COUNT,
+    RAPTOR_ADDRESS_MAX_STATION_COUNT,
+    RAPTOR_AGENCY_NODE_STATION_COUNT,
+    RAPTOR_ADDRESS_ACCESS_MAX_WALK_M,
+    RAPTOR_AGENCY_NODE_MAX_WALK_M,
+    RAPTOR_ADDRESS_CANDIDATE_POOL,
+    RAPTOR_AGENCY_NODE_CANDIDATE_POOL,
 } from "./raptorStationMatrixSearch.service";
 export interface NodeResultLike {
     smallestDistanceNode: AgencyNodeDto;
@@ -35,9 +41,21 @@ export class RaptorSearchService {
         useOsrmWalkRanking = false
     ): Promise<RaptorNearestStop[]> {
         if (useOsrmWalkRanking) {
-            return this.matrixSearch.rankStopsByWalkingDistance(coordinates, count);
+            return this.matrixSearch.rankStopsByWalkingDistance(
+                coordinates,
+                RAPTOR_ADDRESS_MAX_STATION_COUNT,
+                RAPTOR_ADDRESS_CANDIDATE_POOL,
+                RAPTOR_ADDRESS_ACCESS_MAX_WALK_M,
+                true
+            );
         }
-        return this.client.findNearestStops(coordinates.latitude, coordinates.longitude, count);
+        return this.matrixSearch.rankStopsByWalkingDistance(
+            coordinates,
+            count || RAPTOR_AGENCY_NODE_STATION_COUNT,
+            RAPTOR_AGENCY_NODE_CANDIDATE_POOL,
+            RAPTOR_AGENCY_NODE_MAX_WALK_M,
+            false
+        );
     }
 
     /** Build AZ3 node result from the closest Raptor GTFS stop. */

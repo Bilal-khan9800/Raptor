@@ -27,6 +27,13 @@ from config import CONFIG, CALIF_TZ
 INF = float("inf")
 
 
+def _time_in_window(t: int, win_start: int, win_end: int) -> bool:
+    """True if t lies in [win_start, win_end], including windows that cross midnight."""
+    if win_start <= win_end:
+        return win_start <= t <= win_end
+    return t >= win_start or t <= win_end % CONFIG.SECONDS_PER_DAY
+
+
 # --------------------------------------------------------------------------- #
 # Data model (slotted for memory efficiency)
 # --------------------------------------------------------------------------- #
@@ -391,24 +398,32 @@ def build_spatial_grid(stops_dict, cell_size_deg: float):
 
 
 def _compute_footpaths(stops_dict):
-    """Build short walking transfers using a spatial grid (configurable radius)."""
+    """Build walking transfers using a spatial grid (configurable radius, capped fan-out)."""
     max_dist_km = CONFIG.MAX_WALK_DISTANCE_M / 1000.0
     cell = max(CONFIG.MAX_WALK_DISTANCE_M / 111000.0, 1e-4)
     grid, cell = build_spatial_grid(stops_dict, cell)
     walk_speed = CONFIG.WALK_SPEED_MPS
+    max_fanout = max(8, CONFIG.MAX_FOOTPATHS_PER_STOP)
+    # Cover diagonal neighbours when the walk radius spans multiple cells.
+    cell_radius = max(1, int(math.ceil(max_dist_km / (cell * 111.0))))
 
     for stop in stops_dict.values():
         gx = int(stop.lat / cell)
         gy = int(stop.lon / cell)
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
+        candidates: List[Tuple[int, str]] = []
+        for dx in range(-cell_radius, cell_radius + 1):
+            for dy in range(-cell_radius, cell_radius + 1):
                 for other in grid.get((gx + dx, gy + dy), ()):
                     if other.stop_id == stop.stop_id:
                         continue
                     dist_km = haversine(stop.lat, stop.lon, other.lat, other.lon)
                     if dist_km <= max_dist_km:
                         walk_time = int((dist_km * 1000.0) / walk_speed)
-                        stop.footpaths.append((other.stop_id, walk_time))
+                        candidates.append((walk_time, other.stop_id))
+        if not candidates:
+            continue
+        candidates.sort(key=lambda x: x[0])
+        stop.footpaths = [(sid, t) for t, sid in candidates[:max_fanout]]
 
 
 # --------------------------------------------------------------------------- #
@@ -428,7 +443,52 @@ class RaptorRouter:
         self.route_pos_trips = self._build_route_pos_trips()
 
         self._query_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+        self._stop_spatial_grid, self._stop_spatial_cell = build_spatial_grid(
+            self.stops,
+            max(CONFIG.AZ3_ADDRESS_EXPANDED_SEARCH_M / 111000.0, 2e-3),
+        )
         print("[router] ready.")
+
+    def find_nearest_stops(
+        self,
+        lat: float,
+        lon: float,
+        limit: int = 5,
+        max_walk_m: float | None = None,
+    ) -> list:
+        """
+        O(local cells) nearest-stop lookup for AZ3 coordinate anchoring.
+        Replaces the previous O(all-stops) scan in az3_api.
+        """
+        max_walk_m = max_walk_m if max_walk_m is not None else CONFIG.AZ3_ADDRESS_STOP_SEARCH_M
+        max_dist_km = max_walk_m / 1000.0
+        cell = self._stop_spatial_cell
+        gx = int(lat / cell)
+        gy = int(lon / cell)
+        cell_radius = max(1, int(math.ceil(max_dist_km / (cell * 111.0))))
+
+        ranked: list[tuple[float, str, TransitStop]] = []
+        for dx in range(-cell_radius, cell_radius + 1):
+            for dy in range(-cell_radius, cell_radius + 1):
+                for stop in self._stop_spatial_grid.get((gx + dx, gy + dy), ()):
+                    dist_m = haversine(lat, lon, stop.lat, stop.lon) * 1000.0
+                    if dist_m <= max_walk_m:
+                        ranked.append((dist_m, stop.stop_id, stop))
+        ranked.sort(key=lambda x: x[0])
+
+        out = []
+        for dist_m, sid, stop in ranked[:limit]:
+            walk_sec = int(dist_m / CONFIG.WALK_SPEED_MPS) if CONFIG.WALK_SPEED_MPS > 0 else 0
+            out.append({
+                "stop_id": sid,
+                "name": stop.name,
+                "agency_id": stop.agency_id,
+                "lat": stop.lat,
+                "lon": stop.lon,
+                "distance_m": round(dist_m, 1),
+                "walk_seconds": walk_sec,
+            })
+        return out
 
     # ----- index construction ----- #
     def _build_stop_to_routes(self):
@@ -756,7 +816,7 @@ class RaptorRouter:
                 if sum(1 for leg in legs if leg["type"] == "transit") - 1 > CONFIG.MAX_TRANSFERS:
                     continue
                 first_dep = legs[0]["departure_time"]
-                if not (win_start <= first_dep <= win_end):
+                if not _time_in_window(first_dep, win_start, win_end):
                     continue
                 sig = (first_dep, j["arrival_time"],
                        tuple(leg.get("trip_id") or "walk" for leg in legs))

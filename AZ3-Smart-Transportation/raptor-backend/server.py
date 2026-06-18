@@ -46,6 +46,14 @@ def get_router_snapshot():
     return router_instance
 
 
+def get_shapes_snapshot() -> dict:
+    if shapes_cache:
+        return shapes_cache
+    if router_instance is not None and getattr(router_instance, "shapes", None):
+        return router_instance.shapes
+    return {}
+
+
 def is_data_ready() -> bool:
     return bool(get_stops_snapshot()) and router_instance is not None
 
@@ -393,6 +401,7 @@ register_az3_routes(
     app,
     get_router=get_router_snapshot,
     get_stops=get_stops_snapshot,
+    get_shapes=get_shapes_snapshot,
     get_data_loaded=is_data_ready,
 )
 

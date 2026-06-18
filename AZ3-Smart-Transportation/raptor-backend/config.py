@@ -137,7 +137,7 @@ class Config:
 
     # Cap on distinct source departures evaluated per query (Range RAPTOR is
     # incremental, so each extra departure is cheap, but this bounds worst case).
-    MAX_DEPARTURES: int = _get_int("RAPTOR_MAX_DEPARTURES", 60)
+    MAX_DEPARTURES: int = _get_int("RAPTOR_MAX_DEPARTURES", 200)
 
     # ----- TESTING ONLY: fixed search window -------------------------------- #
     # When enabled, ignores LEAVE_NOW / ROUND_DOWN_TO_HOUR and uses a fixed
@@ -150,12 +150,12 @@ class Config:
     # ----- RAPTOR core ---------------------------------------------------- #
     # Hard cap on vehicle changes (train <-> carpool <-> train). Walks do not
     # count as transfers. 2 transfers => at most 3 transit legs per journey.
-    MAX_TRANSFERS: int = _get_int("RAPTOR_MAX_TRANSFERS", 2)
-    MAX_ROUNDS: int = _get_int("RAPTOR_MAX_ROUNDS", 8)          # upper bound on RAPTOR rounds
-    TRANSFER_BUFFER_SEC: int = _get_int("RAPTOR_TRANSFER_BUFFER_SEC", 120)
+    MAX_TRANSFERS: int = _get_int("RAPTOR_MAX_TRANSFERS", 10)
+    MAX_ROUNDS: int = _get_int("RAPTOR_MAX_ROUNDS", 12)          # upper bound on RAPTOR rounds
+    TRANSFER_BUFFER_SEC: int = _get_int("RAPTOR_TRANSFER_BUFFER_SEC", 600)
 
     # How many distinct carpool+transit combination journeys to return.
-    MAX_CARPOOL_JOURNEY_OPTIONS: int = _get_int("RAPTOR_MAX_CARPOOL_OPTIONS", 3)
+    MAX_CARPOOL_JOURNEY_OPTIONS: int = _get_int("RAPTOR_MAX_CARPOOL_OPTIONS", 8)
 
     @classmethod
     def effective_max_rounds(cls) -> int:
@@ -164,13 +164,25 @@ class Config:
 
     # A* style geometric pruning of the marked-stop frontier.
     ENABLE_ASTAR_PRUNING: bool = _get_bool("RAPTOR_ENABLE_ASTAR", True)
-    ASTAR_MAX_SPEED_MPS: float = _get_float("RAPTOR_ASTAR_MAX_SPEED_MPS", 36.0)
+    # Higher speed => looser prune => more transfer options survive (still fast).
+    ASTAR_MAX_SPEED_MPS: float = _get_float("RAPTOR_ASTAR_MAX_SPEED_MPS", 55.0)
 
     # ----- Footpaths / walking ------------------------------------------- #
     WALK_SPEED_MPS: float = _get_float("RAPTOR_WALK_SPEED_MPS", 1.1)        # ~4 km/h
-    MAX_WALK_DISTANCE_M: float = _get_float("RAPTOR_MAX_WALK_DISTANCE_M", 800.0)
+    MAX_WALK_DISTANCE_M: float = _get_float("RAPTOR_MAX_WALK_DISTANCE_M", 1200.0)
+    # Cap footpath fan-out per stop (keeps multi-transfer search fast at hubs).
+    MAX_FOOTPATHS_PER_STOP: int = _get_int("RAPTOR_MAX_FOOTPATHS_PER_STOP", 32)
     # Reject journeys containing a single walking leg longer than this.
-    MAX_WALK_LEG_SEC: int = _get_int("RAPTOR_MAX_WALK_LEG_SEC", 600)
+    MAX_WALK_LEG_SEC: int = _get_int("RAPTOR_MAX_WALK_LEG_SEC", 1080)
+
+    # ----- AZ3 integration defaults ------------------------------------ #
+    AZ3_DEFAULT_WINDOW_BEFORE_SEC: int = _get_int("RAPTOR_AZ3_WINDOW_BEFORE_SEC", 7200)
+    AZ3_DEFAULT_WINDOW_AFTER_SEC: int = _get_int("RAPTOR_AZ3_WINDOW_AFTER_SEC", 7200)
+    # Agency-node stop pick (~2 mi).
+    AZ3_NEAREST_STOP_SEARCH_M: float = _get_float("RAPTOR_AZ3_NEAREST_STOP_SEARCH_M", 3200.0)
+    # Address search: wide radius (~5 mi); access leg can be rideshare.
+    AZ3_ADDRESS_STOP_SEARCH_M: float = _get_float("RAPTOR_AZ3_ADDRESS_STOP_SEARCH_M", 8047.0)
+    AZ3_ADDRESS_EXPANDED_SEARCH_M: float = _get_float("RAPTOR_AZ3_ADDRESS_EXPANDED_SEARCH_M", 16093.0)
 
     # ----- Service-day filtering ----------------------------------------- #
     SERVICE_DAY_FILTER: bool = _get_bool("RAPTOR_SERVICE_DAY_FILTER", True)
@@ -182,8 +194,8 @@ class Config:
 
     # ----- Query result cache -------------------------------------------- #
     QUERY_CACHE_ENABLED: bool = _get_bool("RAPTOR_QUERY_CACHE_ENABLED", True)
-    QUERY_CACHE_TTL_SEC: int = _get_int("RAPTOR_QUERY_CACHE_TTL_SEC", 60)
-    QUERY_CACHE_SIZE: int = _get_int("RAPTOR_QUERY_CACHE_SIZE", 512)
+    QUERY_CACHE_TTL_SEC: int = _get_int("RAPTOR_QUERY_CACHE_TTL_SEC", 120)
+    QUERY_CACHE_SIZE: int = _get_int("RAPTOR_QUERY_CACHE_SIZE", 2048)
 
     # ----- Output formatting / shapes ------------------------------------ #
     SECONDS_PER_DAY: int = 86400

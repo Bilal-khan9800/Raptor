@@ -1,6 +1,7 @@
 import {
     AgencyNodeDto,
     ClassifiedTrip,
+    ClassifiedTripLeg,
     Coordinate,
     MetricClassifiedTrip,
     SearchType,
@@ -10,7 +11,12 @@ import {
 import {
     getTravelMetric,
 } from "../../util/helper.utility";
+import {
+    ACCESS_EGRESS_RIDE_ON_DEMAND_MILES,
+    MAX_INTER_TRANSFER_WALK_MINUTES,
+} from "../../util/shared/travel.constants";
 import {RaptorSearchService} from "../raptor/raptorSearch.service";
+import {RAPTOR_ADDRESS_MAX_STATION_COUNT} from "../raptor/raptorStationMatrixSearch.service";
 import {RaptorGraphAdapterService} from "../raptor/raptorGraphAdapter.service";
 import {RaptorSyntheticTripBuilder} from "../raptor/raptorSyntheticTripBuilder.service";
 import neo4j from "neo4j-driver";
@@ -680,9 +686,13 @@ export class RiderDriverRouteMatchingStrategy {
     ): Promise<MetricClassifiedTrip> {
         let nodeSearchTime: any = new Date().getTime();
 
-        // Raptor-style: 3 nearest GTFS stops per side (no primary/hub/station depth matrix).
-        const originStops = await this.raptorSearchService.findNearestStations(originCoordinates, 3, originNodeId == null);
-        const destinationStops = await this.raptorSearchService.findNearestStations(destinationCoordinates, 3, destinationNodeId == null);
+        // Raptor: nearest GTFS stops per side (wide radius + OSRM walk rank for addresses).
+        const originStops = await this.raptorSearchService.findNearestStations(
+            originCoordinates, RAPTOR_ADDRESS_MAX_STATION_COUNT, originNodeId == null
+        );
+        const destinationStops = await this.raptorSearchService.findNearestStations(
+            destinationCoordinates, RAPTOR_ADDRESS_MAX_STATION_COUNT, destinationNodeId == null
+        );
 
         if (!originStops.length) {
             throw new Error("Unable to find GTFS stops near the origin address");
@@ -1048,6 +1058,7 @@ export class RiderDriverRouteMatchingStrategy {
 
         this.applyP1RejectShortDuplicatedLeg1(state);
         this.applyP2RejectShortDuplicatedLeg2(state);
+        this.applyRejectLongInterTransferWalk(state);
         const transformedP3 = this.applyP3TruncateShortFirstLeg(state, dbTripsById, riderDirectDurationMinutes);
         const transformedP4 = this.applyP4TruncateShortLastLeg(state, dbTripsById, riderDirectDurationMinutes);
         if (afterP3P4Transform) {
@@ -1275,6 +1286,23 @@ export class RiderDriverRouteMatchingStrategy {
             if (leg3Id === leg2Id && leg3Count <= 1) continue;
 
             rejectTripIn(state, i, "P2", "P2: short leg2 duplicated as another option leg2");
+        }
+    }
+
+    /** Reject trips where walking between transit legs exceeds MAX_INTER_TRANSFER_WALK_MINUTES. */
+    private applyRejectLongInterTransferWalk(state: FilteringState): void {
+        for (let i = 0; i < state.graphTrips.length; i++) {
+            if (!isAcceptedIn(state, i)) continue;
+            const walks: number[] = state.graphTrips[i]?.transferWalkDurations ?? [];
+            const tooLong = walks.some((w: number) => (w ?? 0) > MAX_INTER_TRANSFER_WALK_MINUTES);
+            if (tooLong) {
+                rejectTripIn(
+                    state,
+                    i,
+                    "P2",
+                    `P2: inter-transfer walk exceeds ${MAX_INTER_TRANSFER_WALK_MINUTES} min`
+                );
+            }
         }
     }
 
@@ -1664,8 +1692,7 @@ export class RiderDriverRouteMatchingStrategy {
             twoTransferFound: number,
         },
     }> {
-        const rideOnDemandTriggerDistanceThresholdMiles: number =
-            (await new DBSummaryService().getRideOnDemandTriggerDistanceThreshold()).data.rideOnDemandTriggerDistanceThreshold;
+        const rideOnDemandTriggerDistanceThresholdMiles: number = ACCESS_EGRESS_RIDE_ON_DEMAND_MILES;
         let graphSearchTime: number = new Date().getTime();
         let graphPotentialValidTrips: any[] = [];
         let raptorDirectFound = 0;
@@ -1764,6 +1791,7 @@ export class RiderDriverRouteMatchingStrategy {
             useOriginAddressWalk: addressSearchContext?.useOriginAddressWalk ?? false,
             useDestinationAddressWalk: addressSearchContext?.useDestinationAddressWalk ?? false,
             rideOnDemandTriggerDistanceMiles: rideOnDemandTriggerDistanceThresholdMiles,
+            nearestStationCount: RAPTOR_ADDRESS_MAX_STATION_COUNT,
         });
 
         graphPotentialValidTrips = scoreAndRankTrips(matrixResult.trips, departureDateTime, "RaptorMatrix");
@@ -1811,6 +1839,14 @@ export class RiderDriverRouteMatchingStrategy {
                         {
                             association: "agencyNode",
                             required: true,
+                            attributes: [
+                                "id",
+                                "agencyNodeId",
+                                "agencyNodeName",
+                                "latitude",
+                                "longitude",
+                                "agencyAccountId",
+                            ],
                             include: [
                                 {
                                     association: "agencyAccount",
@@ -1953,7 +1989,7 @@ export class RiderDriverRouteMatchingStrategy {
                             graphTrip,
                             "origin",
                             resolvedOrigin,
-                            Boolean(addressSearchContext?.useOriginAddressWalk)
+                            true
                         );
                     }
                 }
@@ -1974,7 +2010,7 @@ export class RiderDriverRouteMatchingStrategy {
                             graphTrip,
                             "destination",
                             resolvedDestination,
-                            Boolean(addressSearchContext?.useDestinationAddressWalk)
+                            true
                         );
                     }
                 }
@@ -2059,7 +2095,59 @@ export class RiderDriverRouteMatchingStrategy {
                 return parseFloat((meters / METERS_PER_MILE).toFixed(2));
             };
 
-            let classifiedTrip = {
+            const extractAddedDelay = (value: any): number => {
+                if (typeof value === "number" && Number.isFinite(value)) return value;
+                return extractDelaySeconds(value);
+            };
+
+            const classificationForLegIndex = (legIndex: number): TripClassification => {
+                if (legIndex === 0) return TripClassification.Primary;
+                if (legIndex === 1) return TripClassification.Secondary;
+                return TripClassification.Tertiary;
+            };
+
+            const buildClassifiedTripLeg = (legIndex: number, totalLegs: number): ClassifiedTripLeg => {
+                const isLastLeg = legIndex === totalLegs - 1;
+                return {
+                    classification: classificationForLegIndex(legIndex),
+                    confirmedDepartureDate: graphPotentialValidTrip.legRiderDepartureDates?.[legIndex]
+                        ?? getOriginalDateTime(legIndex, "departure")?.slice(0, 10)
+                        ?? null,
+                    tripOriginalDate: graphPotentialValidTrip.tripDates?.[legIndex]
+                        ?? getOriginalDateTime(legIndex, "departure")?.slice(0, 10)
+                        ?? null,
+                    driverTrip: dbPotentialValidTrips[extractNumeric(graphPotentialValidTrip.tripIDs?.[legIndex])],
+                    riderOriginRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[legIndex * 2]),
+                    riderDestinationRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[legIndex * 2 + 1]),
+                    transferWaitTime: isLastLeg
+                        ? NaN
+                        : Math.max(0, extractNumeric(graphPotentialValidTrip.transferTime?.[legIndex + 1])),
+                    transferWalkDuration: isLastLeg
+                        ? undefined
+                        : extractNumeric(graphPotentialValidTrip.transferWalkDurations?.[legIndex]),
+                    transferWalkDistance: isLastLeg
+                        ? undefined
+                        : metersToMiles(graphPotentialValidTrip.transferWalkDistances?.[legIndex]),
+                    riderCumulativeDuration: extractNumeric(graphPotentialValidTrip.legTime?.[legIndex]),
+                    ...(legIndex === 0 ? {combination: extractNumeric(graphPotentialValidTrip.combination)} : {}),
+                    adjustedDepartureArrivalDateTimes: [
+                        getAdjustedDateTime(legIndex, "departure"),
+                        getAdjustedDateTime(legIndex, "arrival"),
+                    ].filter((x): x is string => !!x),
+                    addedDelay: extractAddedDelay(graphPotentialValidTrip.addedDelay?.[legIndex]),
+                };
+            };
+
+            const legCount = getLegCount(graphPotentialValidTrip);
+            const rootLeg = buildClassifiedTripLeg(0, legCount);
+            let currentLeg: ClassifiedTripLeg = rootLeg;
+            for (let legIndex = 1; legIndex < legCount; legIndex++) {
+                const nextLeg = buildClassifiedTripLeg(legIndex, legCount);
+                currentLeg.intersectingTrip = nextLeg;
+                currentLeg = nextLeg;
+            }
+
+            const classifiedTrip = {
                 originNodeWalkDuration: extractNumeric(graphPotentialValidTrip.walkDurations?.[0]),
                 destinationNodeWalkDuration: extractNumeric(graphPotentialValidTrip.walkDurations?.[1]),
                 originNodeWalkDistance: metersToMiles(graphPotentialValidTrip.walkDistances?.[0]),
@@ -2073,75 +2161,9 @@ export class RiderDriverRouteMatchingStrategy {
                 tripKey: graphPotentialValidTrip.tripKey,
                 originalDepartureTime: graphPotentialValidTrip.originalDepartureTime ?? undefined,
                 originalArrivalTime: graphPotentialValidTrip.originalArrivalTime ?? undefined,
-                classifiedTripLeg: {
-                    classification: TripClassification.Primary,
-                    confirmedDepartureDate: graphPotentialValidTrip.legRiderDepartureDates?.[0]
-                        ?? getOriginalDateTime(0, "departure")?.slice(0, 10)
-                        ?? null,
-                    tripOriginalDate: graphPotentialValidTrip.tripDates?.[0]
-                        ?? getOriginalDateTime(0, "departure")?.slice(0, 10)
-                        ?? null,
-                    driverTrip: dbPotentialValidTrips[extractNumeric(graphPotentialValidTrip.tripIDs?.[0])],
-                    riderOriginRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[0]),
-                    riderDestinationRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[1]),
-                    transferWaitTime: Math.max(0, extractNumeric(graphPotentialValidTrip.transferTime?.[1])),
-                    transferWalkDuration: extractNumeric(graphPotentialValidTrip.transferWalkDurations?.[0]),
-                    transferWalkDistance: metersToMiles(graphPotentialValidTrip.transferWalkDistances?.[0]),
-                    riderCumulativeDuration: extractNumeric(graphPotentialValidTrip.legTime?.[0]),
-                    combination: extractNumeric(graphPotentialValidTrip.combination),
-                    adjustedDepartureArrivalDateTimes: [
-                        getAdjustedDateTime(0, "departure"),
-                        getAdjustedDateTime(0, "arrival")
-                    ].filter((x): x is string => !!x),
-                    addedDelay: extractDelaySeconds(graphPotentialValidTrip.addedDelay[0]),
-                }
+                raptorTransitLegs: graphPotentialValidTrip._raptorTransitLegs,
+                classifiedTripLeg: rootLeg,
             } as ClassifiedTrip;
-
-            if (graphPotentialValidTrip.tripClassification === "Secondary" || graphPotentialValidTrip.tripClassification === "Tertiary") {
-                classifiedTrip.classifiedTripLeg.intersectingTrip = {
-                    classification: TripClassification.Secondary,
-                    confirmedDepartureDate: graphPotentialValidTrip.legRiderDepartureDates?.[1]
-                        ?? getOriginalDateTime(1, "departure")?.slice(0, 10)
-                        ?? null,
-                    tripOriginalDate: graphPotentialValidTrip.tripDates?.[1]
-                        ?? getOriginalDateTime(1, "departure")?.slice(0, 10)
-                        ?? null,
-                    driverTrip: dbPotentialValidTrips[extractNumeric(graphPotentialValidTrip.tripIDs?.[1])],
-                    riderOriginRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[2]),
-                    riderDestinationRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[3]),
-                    transferWaitTime: Math.max(0, extractNumeric(graphPotentialValidTrip.transferTime?.[2])),
-                    transferWalkDuration: extractNumeric(graphPotentialValidTrip.transferWalkDurations?.[1]),
-                    transferWalkDistance: metersToMiles(graphPotentialValidTrip.transferWalkDistances?.[1]),
-                    riderCumulativeDuration: extractNumeric(graphPotentialValidTrip.legTime?.[1]),
-                    adjustedDepartureArrivalDateTimes: [
-                        getAdjustedDateTime(1, "departure"),
-                        getAdjustedDateTime(1, "arrival")
-                    ].filter((x): x is string => !!x),
-                    addedDelay: extractDelaySeconds(graphPotentialValidTrip.addedDelay[1])
-                };
-
-                if (graphPotentialValidTrip.tripClassification === "Tertiary") {
-                    classifiedTrip.classifiedTripLeg.intersectingTrip.intersectingTrip = {
-                        classification: TripClassification.Tertiary,
-                        confirmedDepartureDate: graphPotentialValidTrip.legRiderDepartureDates?.[2]
-                            ?? getOriginalDateTime(2, "departure")?.slice(0, 10)
-                            ?? null,
-                        tripOriginalDate: graphPotentialValidTrip.tripDates?.[2]
-                            ?? getOriginalDateTime(2, "departure")?.slice(0, 10)
-                            ?? null,
-                        driverTrip: dbPotentialValidTrips[extractNumeric(graphPotentialValidTrip.tripIDs?.[2])],
-                        riderOriginRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[4]),
-                        riderDestinationRank: extractNumeric(graphPotentialValidTrip.stopRanks?.[5]),
-                        transferWaitTime: NaN,
-                        riderCumulativeDuration: extractNumeric(graphPotentialValidTrip.legTime?.[2]),
-                        adjustedDepartureArrivalDateTimes: [
-                            getAdjustedDateTime(2, "departure"),
-                            getAdjustedDateTime(2, "arrival")
-                        ].filter((x): x is string => !!x),
-                        addedDelay: extractDelaySeconds(graphPotentialValidTrip.addedDelay[2])
-                    };
-                }
-            }
             this.finalClassifiedTrips.push(classifiedTrip);
         });
 

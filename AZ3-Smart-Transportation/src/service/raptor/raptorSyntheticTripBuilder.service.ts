@@ -1,14 +1,33 @@
 import {TripDto, TripNodeAssociatedTripDto} from "../../util/interface.utility";
-import {RaptorLeg} from "./raptorClient.service";
+import {RaptorClientService, RaptorLeg} from "./raptorClient.service";
 import {RaptorStopResolverService} from "./raptorStopResolver.service";
 
 let syntheticIdCounter = -1;
 
 export class RaptorSyntheticTripBuilder {
     private readonly stopResolver: RaptorStopResolverService;
+    private readonly raptorClient: RaptorClientService;
 
-    constructor(stopResolver?: RaptorStopResolverService) {
+    constructor(stopResolver?: RaptorStopResolverService, raptorClient?: RaptorClientService) {
         this.stopResolver = stopResolver ?? new RaptorStopResolverService();
+        this.raptorClient = raptorClient ?? new RaptorClientService();
+    }
+
+    private async resolveStopCoords(
+        stopId: string,
+        agencyNodeId: number | null
+    ): Promise<{latitude: number; longitude: number}> {
+        const fromRaptor = await this.raptorClient.getStop(stopId);
+        if (fromRaptor && Number.isFinite(fromRaptor.lat) && Number.isFinite(fromRaptor.lon)) {
+            return {latitude: fromRaptor.lat, longitude: fromRaptor.lon};
+        }
+        if (agencyNodeId) {
+            const resolved = await this.stopResolver.resolveFromAgencyNodeId(agencyNodeId);
+            if (resolved && Number.isFinite(resolved.lat) && Number.isFinite(resolved.lon)) {
+                return {latitude: resolved.lat, longitude: resolved.lon};
+            }
+        }
+        return {latitude: 0, longitude: 0};
     }
 
     async buildFromLeg(leg: RaptorLeg, _serviceDate: string): Promise<TripDto> {
@@ -21,6 +40,11 @@ export class RaptorSyntheticTripBuilder {
             this.stopResolver.parseRaptorStopId(leg.to_stop_id).operator,
             toGtfs
         );
+
+        const [fromCoords, toCoords] = await Promise.all([
+            this.resolveStopCoords(leg.from_stop_id, fromAgencyNodeId),
+            this.resolveStopCoords(leg.to_stop_id, toAgencyNodeId),
+        ]);
 
         const tripNodes: TripNodeAssociatedTripDto[] = [
             {
@@ -35,8 +59,8 @@ export class RaptorSyntheticTripBuilder {
                     id: fromAgencyNodeId ?? 0,
                     agencyNodeId: fromGtfs,
                     agencyNodeName: leg.from_stop_id,
-                    latitude: 0,
-                    longitude: 0,
+                    latitude: fromCoords.latitude,
+                    longitude: fromCoords.longitude,
                 } as any,
             } as TripNodeAssociatedTripDto,
             {
@@ -51,8 +75,8 @@ export class RaptorSyntheticTripBuilder {
                     id: toAgencyNodeId ?? 0,
                     agencyNodeId: toGtfs,
                     agencyNodeName: leg.to_stop_id,
-                    latitude: 0,
-                    longitude: 0,
+                    latitude: toCoords.latitude,
+                    longitude: toCoords.longitude,
                 } as any,
             } as TripNodeAssociatedTripDto,
         ];

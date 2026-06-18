@@ -1,0 +1,9 @@
+{
+  "name": "raptor-standalone",
+  "private": true,
+  "description": "Standalone Raptor app (separate ports from AZ3-Smart-Transportation)",
+  "scripts": {
+    "dev:backend": "npm run dev --prefix backend",
+    "dev:frontend": "npm run dev --prefix Frontend"
+  }
+}

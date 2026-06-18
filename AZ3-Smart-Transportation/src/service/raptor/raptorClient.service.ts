@@ -104,6 +104,39 @@ export class RaptorClientService {
         }
     }
 
+    async getLegGeometry(
+        fromStopId: string,
+        toStopId: string,
+        shapeId?: string | null
+    ): Promise<Array<[number, number]>> {
+        try {
+            const params: Record<string, string> = {
+                from_stop_id: fromStopId,
+                to_stop_id: toStopId,
+            };
+            if (shapeId) params.shape_id = shapeId;
+
+            const {data} = await axios.get(`${this.baseUrl}/api/az3/leg-geometry`, {
+                params,
+                timeout: 15000,
+            });
+            const coords = data?.coordinates;
+            if (!Array.isArray(coords) || coords.length < 2) return [];
+
+            return coords
+                .map((c: unknown) => {
+                    if (!Array.isArray(c) || c.length < 2) return null;
+                    const lng = Number(c[0]);
+                    const lat = Number(c[1]);
+                    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+                    return [lng, lat] as [number, number];
+                })
+                .filter((c): c is [number, number] => c != null);
+        } catch {
+            return [];
+        }
+    }
+
     async searchJourneys(request: Az3RaptorSearchRequest): Promise<Az3RaptorSearchResponse> {
         const {data} = await axios.post(`${this.baseUrl}/api/az3/search`, request, {timeout: 120000});
         return data;

@@ -67,6 +67,9 @@ import {TripNodeRepository} from "../database_configuration/repository/tripNode.
 import {neo4jDriver} from "../database_configuration/neo4j.db";
 import neo4j from "neo4j-driver";
 import {DBSummaryService} from "./dbsummary.service";
+import {ACCESS_EGRESS_RIDE_ON_DEMAND_MILES, CROW_WALK_SPEED_MPS, MAX_INTER_TRANSFER_WALK_MINUTES} from "../util/shared/travel.constants";
+import {getDistance} from "geolib";
+import {RaptorClientService} from "./raptor/raptorClient.service";
 
 dotenv.config({quiet: true});
 
@@ -81,6 +84,7 @@ export class TripService {
     private rideMetadataRepository: RideMetadataRepository;
     private tripPassengerRepository: TripPassengerRepository;
     private tripNodeRepository: TripNodeRepository;
+    private readonly raptorClient = new RaptorClientService();
 
     constructor() {
         this.tripRepository = new TripRepository();
@@ -577,20 +581,196 @@ export class TripService {
         return {status: 200, data: {trips: processedTripList}};
     }
 
+    /** Resolve agency node to map [longitude, latitude]. */
+    private async resolveNodeLngLat(
+        agencyNodeRepo: AgencyNodeRepository,
+        nodeId: number | undefined | null
+    ): Promise<[number, number] | null> {
+        const id = Number(nodeId);
+        if (!Number.isFinite(id)) return null;
+        const node = await agencyNodeRepo.findAgencyNodeByPK(id);
+        const lng = Number(node?.longitude);
+        const lat = Number(node?.latitude);
+        if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null;
+        return [lng, lat];
+    }
+
+    private async resolveRaptorStopLngLat(stopId: string | undefined): Promise<[number, number] | null> {
+        if (!stopId) return null;
+        const stop = await this.raptorClient.getStop(stopId);
+        if (!stop || !Number.isFinite(stop.lat) || !Number.isFinite(stop.lon)) return null;
+        return [stop.lon, stop.lat];
+    }
+
+    /**
+     * Transfer walk polyline for the map — always foot OSRM between leg boundary nodes.
+     * Skips misleading long lines when endpoints are too far for the stated walk duration.
+     */
+    private async buildTransferWalkLine(
+        agencyNodeRepo: AgencyNodeRepository,
+        fromNodeId: number | undefined | null,
+        toNodeId: number | undefined | null,
+        expectedDurationMinutes?: number,
+        endpointOverride?: {
+            from?: [number, number] | null;
+            to?: [number, number] | null;
+        }
+    ): Promise<Array<[number, number]>> {
+        const from = endpointOverride?.from ?? await this.resolveNodeLngLat(agencyNodeRepo, fromNodeId);
+        const to = endpointOverride?.to ?? await this.resolveNodeLngLat(agencyNodeRepo, toNodeId);
+        if (!from || !to) return [];
+
+        const fromCoord: Coordinate = {longitude: from[0], latitude: from[1]};
+        const toCoord: Coordinate = {longitude: to[0], latitude: to[1]};
+        const crowMeters = getDistance(
+            {latitude: from[1], longitude: from[0]},
+            {latitude: to[1], longitude: to[0]}
+        );
+
+        const durationMin = Number(expectedDurationMinutes);
+        const plausibleMaxM = Math.max(
+            (Number.isFinite(durationMin) && durationMin > 0 ? durationMin : MAX_INTER_TRANSFER_WALK_MINUTES) * 60 * CROW_WALK_SPEED_MPS,
+            120
+        );
+
+        // Endpoints too far apart for the walk time we show — don't draw a misleading map line.
+        if (crowMeters > plausibleMaxM * 1.5) {
+            return [];
+        }
+
+        const metric = await getTravelMetric({
+            origin: fromCoord,
+            destination: toCoord,
+            mode: "foot",
+            provider: "osrm",
+            snap: true,
+            fallbackPolicy: "crow",
+        });
+
+        const osrmSec = Number(metric?.durationSeconds);
+        const maxWalkSec = MAX_INTER_TRANSFER_WALK_MINUTES * 60;
+        if (!Number.isFinite(osrmSec) || osrmSec > maxWalkSec) {
+            return [from, to];
+        }
+
+        const line = await getRouteLine({
+            origin: fromCoord,
+            destination: toCoord,
+            mode: "foot",
+            provider: "osrm",
+            snap: true,
+        });
+
+        if (!line.coordinates.length) {
+            return [from, to];
+        }
+
+        return cleanDuplicateCoordinates([from, ...line.coordinates, to]);
+    }
+
+    /** Access/egress walk or ride line for map display. */
+    private async buildAccessEgressLine(
+        from: Coordinate,
+        to: Coordinate,
+        mode: "foot" | "car"
+    ): Promise<Array<[number, number]>> {
+        const fromPt: [number, number] = [from.longitude, from.latitude];
+        const toPt: [number, number] = [to.longitude, to.latitude];
+        const line = await getRouteLine({
+            origin: from,
+            destination: to,
+            mode,
+            provider: "osrm",
+            snap: true,
+        });
+        if (!line.coordinates.length) {
+            return [fromPt, toPt];
+        }
+        return cleanDuplicateCoordinates([fromPt, ...line.coordinates, toPt]);
+    }
+
+    private legSortIndex(legType: string): number {
+        if (legType === "primary") return 0;
+        if (legType === "secondary") return 1;
+        if (legType === "tertiary") return 2;
+        const match = /^leg(\d+)$/.exec(legType);
+        if (match) return Number(match[1]);
+        return 999;
+    }
+
+    private legKeyFromIndex(index: number): string {
+        if (index === 0) return "primary";
+        if (index === 1) return "secondary";
+        if (index === 2) return "tertiary";
+        return `leg${index}`;
+    }
+
+    private collectTripOptionLegs(tripOptions: TripOption): TripDetail[] {
+        let legs: TripDetail[];
+        if (Array.isArray(tripOptions.transitLegs) && tripOptions.transitLegs.length > 0) {
+            legs = [...tripOptions.transitLegs];
+        } else {
+            legs = [];
+            for (let i = 0; i < 32; i++) {
+                const leg = (tripOptions as Record<string, TripDetail | undefined>)[this.legKeyFromIndex(i)];
+                if (!leg) break;
+                legs.push(leg);
+            }
+        }
+
+        if (Array.isArray(tripOptions.raptorTransitLegs) && tripOptions.raptorTransitLegs.length > 0) {
+            legs = legs.map((leg, index) => {
+                const raptorLeg = tripOptions.raptorTransitLegs![index];
+                if (!raptorLeg) return leg;
+                return {
+                    ...leg,
+                    raptorFromStopId: leg.raptorFromStopId ?? raptorLeg.from_stop_id,
+                    raptorToStopId: leg.raptorToStopId ?? raptorLeg.to_stop_id,
+                    raptorShapeId: leg.raptorShapeId ?? raptorLeg.shape_id,
+                };
+            });
+        }
+
+        return legs;
+    }
+
+    private getTransferWalkMinutes(tripOptions: TripOption, transferIndex: number): number {
+        if (Array.isArray(tripOptions.transferWalkDurations) && tripOptions.transferWalkDurations[transferIndex] != null) {
+            return Number(tripOptions.transferWalkDurations[transferIndex]) || 0;
+        }
+        if (transferIndex === 0) return Number(tripOptions.firstTransferWalkDuration ?? 0) || 0;
+        if (transferIndex === 1) return Number(tripOptions.secondTransferWalkDuration ?? 0) || 0;
+        const legs = this.collectTripOptionLegs(tripOptions);
+        return Number((legs[transferIndex] as TripDetail & {transferWalkDuration?: number})?.transferWalkDuration ?? 0) || 0;
+    }
+
     async getOptionOsrmTrip(tripOptions: TripOption): Promise<any> {
         const osrmTrip: OsrmCoordinates = {
             primary: [],
             secondary: [],
             tertiary: [],
+            transitLegs: [],
+            transferWalks: [],
         };
         const shapePointRepo = new ShapePointRepository();
         const agencyNodeRepo = new AgencyNodeRepository();
 
         const processSegment = async (
             segment: TripDetail | undefined,
-            _key: "primary" | "secondary" | "tertiary"
+            _key: string
         ) => {
             if (!segment) return [];
+
+            if (segment.raptorFromStopId && segment.raptorToStopId) {
+                const raptorLine = await this.raptorClient.getLegGeometry(
+                    segment.raptorFromStopId,
+                    segment.raptorToStopId,
+                    segment.raptorShapeId
+                );
+                if (raptorLine.length >= 2) {
+                    return raptorLine;
+                }
+            }
 
             const originNodeId = Number((segment as any).originNode ?? (segment as any).originNodeId);
             const destinationNodeId = Number((segment as any).destinationNode ?? (segment as any).destinationNodeId);
@@ -612,7 +792,7 @@ export class TripService {
                 ]
             });
 
-            const isFlexible = !trip?.fixedTrip;
+            const isFlexible = trip != null ? !trip.fixedTrip : segment.fixedTrip === false;
 
             // For flexible routes, use pickup and drop-off nodes from originRank and destinationRank
             if (isFlexible && segment.originRank !== undefined && segment.destinationRank !== undefined) {
@@ -690,8 +870,38 @@ export class TripService {
                 ? ((segment as any).tripNodes as any[])
                 : [];
 
+            const buildEndpointLine = async (): Promise<Array<[number, number]>> => {
+                if (!hasOriginNodeId || !hasDestinationNodeId) return [];
+                const [originNode, destinationNode] = await Promise.all([
+                    agencyNodeRepo.findAgencyNodeByPK(originNodeId),
+                    agencyNodeRepo.findAgencyNodeByPK(destinationNodeId),
+                ]);
+                const oLng = Number(originNode?.longitude);
+                const oLat = Number(originNode?.latitude);
+                const dLng = Number(destinationNode?.longitude);
+                const dLat = Number(destinationNode?.latitude);
+                if (![oLng, oLat, dLng, dLat].every(Number.isFinite) || (oLat === 0 && oLng === 0) || (dLat === 0 && dLng === 0)) {
+                    return [];
+                }
+                const line = await getRouteLine({
+                    origin: {longitude: oLng, latitude: oLat},
+                    destination: {longitude: dLng, latitude: dLat},
+                    mode: "car",
+                    provider: "osrm",
+                    snap: true,
+                });
+                if (!line.coordinates.length) {
+                    return [[oLng, oLat], [dLng, dLat]];
+                }
+                return cleanDuplicateCoordinates([
+                    [oLng, oLat] as [number, number],
+                    ...line.coordinates,
+                    [dLng, dLat] as [number, number],
+                ]);
+            };
+
             if (!segmentTripNodes.length) {
-                return [];
+                return buildEndpointLine();
             }
 
             const rankToCoordinate = segmentTripNodes
@@ -719,30 +929,63 @@ export class TripService {
                 ? rankWindow.reverse()
                 : rankWindow;
 
+            const validCoords = orderedCoordinates.filter(
+                (node) => !(node.latitude === 0 && node.longitude === 0)
+            );
+
+            if (!validCoords.length) {
+                return buildEndpointLine();
+            }
+
             return cleanDuplicateCoordinates(
-                orderedCoordinates.map((node) => [node.longitude, node.latitude] as [number, number])
+                validCoords.map((node) => [node.longitude, node.latitude] as [number, number])
             );
         };
 
+        const resolveTransferEndpoints = async (
+            fromLeg: TripDetail,
+            toLeg: TripDetail
+        ): Promise<{from?: [number, number] | null; to?: [number, number] | null}> => {
+            const [fromRaptor, toRaptor] = await Promise.all([
+                this.resolveRaptorStopLngLat(fromLeg.raptorToStopId),
+                this.resolveRaptorStopLngLat(toLeg.raptorFromStopId),
+            ]);
+            return {from: fromRaptor, to: toRaptor};
+        };
 
-        const [primary, secondary, tertiary] = await Promise.all([
-            processSegment(tripOptions.primary, "primary"),
-            tripOptions.secondary
-                ? processSegment(tripOptions.secondary, "secondary")
-                : Promise.resolve([]),
-            tripOptions.tertiary
-                ? processSegment(tripOptions.tertiary, "tertiary")
-                : Promise.resolve([]),
-        ]);
 
-        osrmTrip.primary = primary;
-        osrmTrip.secondary = secondary;
-        osrmTrip.tertiary = tertiary;
+        const legDetails = this.collectTripOptionLegs(tripOptions);
+        const transitCoords = await Promise.all(
+            legDetails.map((segment, index) => processSegment(segment, this.legKeyFromIndex(index)))
+        );
 
-        const toCoordinateDto = ([longitude, latitude]: [
-            number,
-            number
-        ]): Coordinate => ({longitude, latitude});
+        osrmTrip.transitLegs = transitCoords;
+        for (let i = 0; i < transitCoords.length; i++) {
+            const key = this.legKeyFromIndex(i);
+            if (key === "primary") osrmTrip.primary = transitCoords[i];
+            else if (key === "secondary") osrmTrip.secondary = transitCoords[i];
+            else if (key === "tertiary") osrmTrip.tertiary = transitCoords[i];
+            else (osrmTrip as unknown as Record<string, Array<[number, number]>>)[key] = transitCoords[i];
+        }
+
+        const transferWalkLines: Array<Array<[number, number]>> = [];
+        for (let i = 0; i < legDetails.length - 1; i++) {
+            const fromLeg = legDetails[i];
+            const toLeg = legDetails[i + 1];
+            if (!fromLeg || !toLeg) continue;
+            const transferEndpoints = await resolveTransferEndpoints(fromLeg, toLeg);
+            const walkLine = await this.buildTransferWalkLine(
+                agencyNodeRepo,
+                fromLeg.destinationNode,
+                toLeg.originNode,
+                this.getTransferWalkMinutes(tripOptions, i),
+                transferEndpoints
+            );
+            transferWalkLines.push(walkLine);
+            if (i === 0) osrmTrip.primaryToSecondaryWalk = walkLine;
+            if (i === 1) osrmTrip.secondaryToTertiaryWalk = walkLine;
+        }
+        osrmTrip.transferWalks = transferWalkLines;
 
         const originSearchBasis = this.normalizeSearchBasis((tripOptions as any)?.originSearchBasis ?? (tripOptions as any)?.searchBasis ?? null);
         const destinationSearchBasis = this.normalizeSearchBasis((tripOptions as any)?.destinationSearchBasis ?? (tripOptions as any)?.searchBasis ?? null);
@@ -751,36 +994,15 @@ export class TripService {
         const originAccessMode: "foot" | "car" = tripOptions.offerPreTransitRideOnDemand ? "car" : "foot";
         const destinationAccessMode: "foot" | "car" = tripOptions.offerPostTransitRideOnDemand ? "car" : "foot";
 
-        if (tripOptions.secondary && osrmTrip.primary.length > 1 && osrmTrip.secondary.length > 0) {
-            osrmTrip.primaryToSecondaryWalk = [
-                osrmTrip.primary.at(-1)!,
-                ...(await getRouteLine({
-                    origin: toCoordinateDto(osrmTrip.primary.at(-1)!),
-                    destination: toCoordinateDto(osrmTrip.secondary.at(0)!),
-                    mode: "foot",
-                    provider: "osrm",
-                    snap: true,
-                })).coordinates,
-                osrmTrip.secondary.at(0)!,
-            ];
+        const firstLeg = legDetails[0];
+        const lastLeg = legDetails.length > 0 ? legDetails[legDetails.length - 1] : undefined;
 
-            if (tripOptions.tertiary && osrmTrip.secondary.length > 1 && osrmTrip.tertiary.length > 0) {
-                osrmTrip.secondaryToTertiaryWalk = [
-                    osrmTrip.secondary.at(-1)!,
-                    ...(await getRouteLine({
-                        origin: toCoordinateDto(osrmTrip.secondary.at(-1)!),
-                        destination: toCoordinateDto(osrmTrip.tertiary.at(0)!),
-                        mode: "foot",
-                        provider: "osrm",
-                        snap: true,
-                    })).coordinates,
-                    osrmTrip.tertiary.at(0)!,
-                ];
-            }
-        }
+        const primaryOriginLngLat = firstLeg
+            ? await this.resolveNodeLngLat(agencyNodeRepo, firstLeg.originNode)
+            : null;
 
         // --- Rider origin walk: address coordinates (preferred) OR riderOriginNode fallback ---
-        if (osrmTrip.primary.length > 0) {
+        if (primaryOriginLngLat) {
             let riderOriginCoord: Coordinate | null = null;
 
             if (originIsAddressSearch &&
@@ -793,52 +1015,42 @@ export class TripService {
                 };
             } else if (
                 tripOptions.riderOriginNode &&
-                tripOptions.primary?.originNode &&
-                tripOptions.riderOriginNode !== tripOptions.primary.originNode
+                firstLeg?.originNode &&
+                tripOptions.riderOriginNode !== firstLeg.originNode
             ) {
-                const [riderOriginAgencyNode, primaryOriginAgencyNode] = await Promise.all([
-                    agencyNodeRepo.findAgencyNodeByPK(tripOptions.riderOriginNode),
-                    agencyNodeRepo.findAgencyNodeByPK(tripOptions.primary.originNode),
-                ]);
+                const riderOriginAgencyNode = await agencyNodeRepo.findAgencyNodeByPK(tripOptions.riderOriginNode);
 
-                if (
-                    riderOriginAgencyNode?.longitude && riderOriginAgencyNode?.latitude &&
-                    primaryOriginAgencyNode?.longitude && primaryOriginAgencyNode?.latitude
-                ) {
+                if (riderOriginAgencyNode?.longitude && riderOriginAgencyNode?.latitude) {
                     riderOriginCoord = {
                         longitude: riderOriginAgencyNode.longitude,
                         latitude: riderOriginAgencyNode.latitude,
                     };
                 }
+            } else if (
+                tripOptions.riderOriginCoordinates?.longitude != null &&
+                tripOptions.riderOriginCoordinates?.latitude != null
+            ) {
+                riderOriginCoord = {
+                    longitude: tripOptions.riderOriginCoordinates.longitude,
+                    latitude: tripOptions.riderOriginCoordinates.latitude,
+                };
             }
 
             if (riderOriginCoord) {
-                osrmTrip.riderOriginWalk = [
-                    [riderOriginCoord.longitude, riderOriginCoord.latitude] as [number, number],
-                    ...(await getRouteLine({
-                        origin: riderOriginCoord,
-                        destination: {
-                            longitude: osrmTrip.primary[0][0],
-                            latitude: osrmTrip.primary[0][1],
-                        },
-                        mode: originAccessMode,
-                        provider: "osrm",
-                        snap: true,
-                    })).coordinates,
-                    [osrmTrip.primary[0][0], osrmTrip.primary[0][1]]
-                ];
+                osrmTrip.riderOriginWalk = await this.buildAccessEgressLine(
+                    riderOriginCoord,
+                    {longitude: primaryOriginLngLat[0], latitude: primaryOriginLngLat[1]},
+                    originAccessMode
+                );
             }
         }
 
-        // --- Rider destination walk: riderDestinationNode vs last leg's destinationNode ---
-        const lastLeg = tripOptions.tertiary ?? tripOptions.secondary ?? tripOptions.primary;
-        const lastLegCoords = tripOptions.tertiary
-            ? osrmTrip.tertiary
-            : tripOptions.secondary
-                ? osrmTrip.secondary
-                : osrmTrip.primary;
+        // --- Rider destination walk ---
+        const lastLegDestLngLat = lastLeg
+            ? await this.resolveNodeLngLat(agencyNodeRepo, lastLeg.destinationNode)
+            : null;
 
-        if (lastLegCoords.length > 0) {
+        if (lastLegDestLngLat) {
             let riderDestCoord: Coordinate | null = null;
 
             if (destinationIsAddressSearch &&
@@ -854,39 +1066,30 @@ export class TripService {
                 lastLeg?.destinationNode &&
                 tripOptions.riderDestinationNode !== lastLeg.destinationNode
             ) {
-                const [lastLegDestAgencyNode, riderDestAgencyNode] = await Promise.all([
-                    agencyNodeRepo.findAgencyNodeByPK(lastLeg.destinationNode),
-                    agencyNodeRepo.findAgencyNodeByPK(tripOptions.riderDestinationNode),
-                ]);
+                const riderDestAgencyNode = await agencyNodeRepo.findAgencyNodeByPK(tripOptions.riderDestinationNode);
 
-                if (
-                    lastLegDestAgencyNode?.longitude && lastLegDestAgencyNode?.latitude &&
-                    riderDestAgencyNode?.longitude && riderDestAgencyNode?.latitude
-                ) {
+                if (riderDestAgencyNode?.longitude && riderDestAgencyNode?.latitude) {
                     riderDestCoord = {
                         longitude: riderDestAgencyNode.longitude,
                         latitude: riderDestAgencyNode.latitude,
                     };
                 }
+            } else if (
+                tripOptions.riderDestinationCoordinates?.longitude != null &&
+                tripOptions.riderDestinationCoordinates?.latitude != null
+            ) {
+                riderDestCoord = {
+                    longitude: tripOptions.riderDestinationCoordinates.longitude,
+                    latitude: tripOptions.riderDestinationCoordinates.latitude,
+                };
             }
 
             if (riderDestCoord) {
-                osrmTrip.riderDestinationWalk = [
-                    [osrmTrip.tertiary.length ? osrmTrip.tertiary.at(-1)![0] : osrmTrip.secondary.length ? osrmTrip.secondary.at(-1)![0] : osrmTrip.primary.at(-1)![0],
-                        osrmTrip.tertiary.length ? osrmTrip.tertiary.at(-1)![1] : osrmTrip.secondary.length ? osrmTrip.secondary.at(-1)![1] : osrmTrip.primary.at(-1)![1]
-                    ],
-                    ...(await getRouteLine({
-                        origin: {
-                            longitude: osrmTrip.tertiary.length ? osrmTrip.tertiary.at(-1)![0] : osrmTrip.secondary.length ? osrmTrip.secondary.at(-1)![0] : osrmTrip.primary.at(-1)![0],
-                            latitude: osrmTrip.tertiary.length ? osrmTrip.tertiary.at(-1)![1] : osrmTrip.secondary.length ? osrmTrip.secondary.at(-1)![1] : osrmTrip.primary.at(-1)![1]
-                        },
-                        destination: riderDestCoord,
-                        mode: destinationAccessMode,
-                        provider: "osrm",
-                        snap: true,
-                    })).coordinates,
-                    [riderDestCoord.longitude, riderDestCoord.latitude] as [number, number],
-                ];
+                osrmTrip.riderDestinationWalk = await this.buildAccessEgressLine(
+                    {longitude: lastLegDestLngLat[0], latitude: lastLegDestLngLat[1]},
+                    riderDestCoord,
+                    destinationAccessMode
+                );
             }
         }
 
@@ -1986,9 +2189,6 @@ export class TripService {
 \n✔ Means Trip Accepted
 \n❌ Means Trip Rejected`);
 
-        outputLog = outputLog.concat(`\n\nIterate the trips and start making sections of trips as primary, secondary or tertiary`);
-        outputLog = outputLog.concat("\n\n****************************************************************************************************");
-
         // CSV header: columns for up to 3 legs
         let outputCsv = "FromNodeDescription_Leg1,FromTime_Leg1,RouteDescription_Leg1,ToNodeDescription_Leg1,ToTime_Leg1," +
             "FromNodeDescription_Leg2,FromTime_Leg2,RouteDescription_Leg2,ToNodeDescription_Leg2,ToTime_Leg2," +
@@ -1999,7 +2199,7 @@ export class TripService {
         let longestDuration = Number.NEGATIVE_INFINITY;
         const unifiedTrips: UnifiedTripData[] = [];
         let walkDistanceSet: Record<string, number> = {};
-        const rideOnDemandTriggerDistanceThreshold: number = (await new DBSummaryService().getRideOnDemandTriggerDistanceThreshold()).data.rideOnDemandTriggerDistanceThreshold;
+        const accessEgressRideOnDemandMiles = ACCESS_EGRESS_RIDE_ON_DEMAND_MILES;
         const timeQualityThreshold: number = (await new DBSummaryService().getTimeQualityThreshold()).data.timeQualityThreshold;
 
         for (let i = 0; i < Math.ceil(classifiedTrips.length / 50); ++i) {
@@ -2016,7 +2216,9 @@ export class TripService {
 
                     const processLeg = async (
                         trip: ClassifiedTripLeg | undefined,
-                        legType: "primary" | "secondary" | "tertiary"
+                        legType: string,
+                        isLastLeg: boolean,
+                        raptorLeg?: {from_stop_id?: string; to_stop_id?: string; shape_id?: string}
                     ) => {
                         if (!trip || !trip.driverTrip) return;
 
@@ -2034,6 +2236,22 @@ export class TripService {
                         const pickupNode = trip.driverTrip.tripNodes?.find(n => n.rank === trip.riderOriginRank);
                         const dropOffNode = trip.driverTrip.tripNodes?.find(n => n.rank === trip.riderDestinationRank);
 
+                        const hydrateAgencyNodeCoords = async (
+                            node: TripNodeAssociatedTripDto | undefined,
+                            stopId?: string
+                        ) => {
+                            if (!node?.agencyNode || !stopId) return;
+                            const lat = Number(node.agencyNode.latitude);
+                            const lon = Number(node.agencyNode.longitude);
+                            if (Number.isFinite(lat) && Number.isFinite(lon) && (lat !== 0 || lon !== 0)) return;
+                            const stop = await this.raptorClient.getStop(stopId);
+                            if (!stop) return;
+                            node.agencyNode.latitude = stop.lat;
+                            node.agencyNode.longitude = stop.lon;
+                        };
+
+                        await hydrateAgencyNodeCoords(pickupNode, raptorLeg?.from_stop_id);
+                        await hydrateAgencyNodeCoords(dropOffNode, raptorLeg?.to_stop_id);
 
                         if (!pickupNode || !dropOffNode || !pickupNode.agencyNode || !dropOffNode.agencyNode) {
                             return;
@@ -2130,7 +2348,7 @@ export class TripService {
                         });
 
                         const leg: UnifiedTripLeg = {
-                            legType,
+                            legType: this.legKeyFromIndex(legs.length),
                             az3TripId: trip.driverTrip.id,
                             tripId: trip.driverTrip.tripId,
                             tripName: trip.driverTrip.tripName!,
@@ -2148,7 +2366,7 @@ export class TripService {
                             adjustedDepartureArrivalDateTimes: adjustedTimesFromArray,
                             tripDuration: trip.riderCumulativeDuration ?? NaN,
                             tripNodes,
-                            transferWaitTime: legType !== "tertiary" ? trip.transferWaitTime : 0,
+                            transferWaitTime: isLastLeg ? 0 : trip.transferWaitTime,
                             transferWalkDuration: trip.transferWalkDuration ?? 0,
                             transferWalkDistance: trip.transferWalkDistance ?? 0,
                             shapeId: trip.driverTrip.shapeId ?? NaN,
@@ -2162,7 +2380,10 @@ export class TripService {
                             destinationZone: dropOffNode?.agencyNode?.zoneId ?? null,
                             addedDelay,
                             confirmedDepartureDate: trip.confirmedDepartureDate,
-                            originalDate: trip.tripOriginalDate
+                            originalDate: trip.tripOriginalDate,
+                            raptorFromStopId: raptorLeg?.from_stop_id,
+                            raptorToStopId: raptorLeg?.to_stop_id,
+                            raptorShapeId: raptorLeg?.shape_id,
                         };
 
 
@@ -2190,9 +2411,25 @@ export class TripService {
                         legs.push(leg);
                     };
 
-                    await processLeg(primaryClassifiedTrip.classifiedTripLeg, "primary");
-                    await processLeg(primaryClassifiedTrip.classifiedTripLeg.intersectingTrip, "secondary");
-                    await processLeg(primaryClassifiedTrip.classifiedTripLeg.intersectingTrip?.intersectingTrip, "tertiary");
+                    const flattenClassifiedLegs = (root: ClassifiedTripLeg | undefined): ClassifiedTripLeg[] => {
+                        const chain: ClassifiedTripLeg[] = [];
+                        let current = root;
+                        while (current) {
+                            chain.push(current);
+                            current = current.intersectingTrip;
+                        }
+                        return chain;
+                    };
+
+                    const classifiedChain = flattenClassifiedLegs(primaryClassifiedTrip.classifiedTripLeg);
+                    for (let legIdx = 0; legIdx < classifiedChain.length; legIdx++) {
+                        await processLeg(
+                            classifiedChain[legIdx],
+                            this.legKeyFromIndex(legIdx),
+                            legIdx === classifiedChain.length - 1,
+                            primaryClassifiedTrip.raptorTransitLegs?.[legIdx]
+                        );
+                    }
 
                     // Calculate total trip duration by summing all leg times, transfer times, and walk times
                     // Note: transferWaitTime already includes the walk time between transfers, so we don't double-count
@@ -2208,11 +2445,11 @@ export class TripService {
                     const preTransitRideOnDemand =
                         typeof primaryClassifiedTrip.offerPreTransitRideOnDemand === "boolean"
                             ? primaryClassifiedTrip.offerPreTransitRideOnDemand
-                            : userOriginToSelectedOriginDistance >= rideOnDemandTriggerDistanceThreshold;
+                            : userOriginToSelectedOriginDistance >= accessEgressRideOnDemandMiles;
                     const postTransitRideOnDemand =
                         typeof primaryClassifiedTrip.offerPostTransitRideOnDemand === "boolean"
                             ? primaryClassifiedTrip.offerPostTransitRideOnDemand
-                            : userDestinationToSelectedDestinationDistance >= rideOnDemandTriggerDistanceThreshold;
+                            : userDestinationToSelectedDestinationDistance >= accessEgressRideOnDemandMiles;
 
                     const unifiedTrip: UnifiedTripData = {
                         tripStartNodeConfirmedDate: legs.at(0)?.confirmedDepartureDate!,
@@ -2240,6 +2477,7 @@ export class TripService {
                         tripKey: primaryClassifiedTrip.tripKey,
                         originalDepartureTime: primaryClassifiedTrip.originalDepartureTime,
                         originalArrivalTime: primaryClassifiedTrip.originalArrivalTime,
+                        raptorTransitLegs: primaryClassifiedTrip.raptorTransitLegs,
                     };
 
                     unifiedTrips.push(unifiedTrip);
@@ -2454,8 +2692,9 @@ export class TripService {
         const displayDestinationWalkDuration = unifiedTrip.riderToTripDestinationDuration ?? 0;
         const displayDestinationWalkDistance = unifiedTrip.riderToTripDestinationDistance ?? 0;
 
-        unifiedTrip.legs.forEach((leg) => {
-            webTrip[leg.legType] = {
+        unifiedTrip.legs.forEach((leg, legIdx) => {
+            const legKey = this.legKeyFromIndex(legIdx);
+            (webTrip as unknown as Record<string, unknown>)[legKey] = {
                 az3TripId: leg.az3TripId,
                 tripId: leg.tripId,
                 tripName: leg.tripName,
@@ -2482,57 +2721,40 @@ export class TripService {
                 transferWalkDistance: leg.transferWalkDistance,
                 shapeId: leg.shapeId,
                 calculatedFare: leg.calculatedFare,
-                addedDelay: leg.addedDelay, // Pass delay to frontend
+                addedDelay: leg.addedDelay,
                 fixedTrip: leg.fixedTrip,
                 confirmedDepartureDate: leg.confirmedDepartureDate,
                 originalDate: leg.originalDate,
             };
         });
 
-        webTrip.tripOption = {
-            primary: webTrip.primary
-                ? {
-                    az3TripId: webTrip.primary.az3TripId,
-                    originNode: webTrip.primary.originNodeId,
-                    destinationNode: webTrip.primary.destinationNodeId,
-                    shapeId: webTrip.primary.shapeId,
-                    originRank: webTrip.primary.originRank,
-                    destinationRank: webTrip.primary.destinationRank,
-                    fixedTrip: webTrip.primary.fixedTrip,
-                    ...(!webTrip.primary.fixedTrip && {addedDelay: webTrip.primary.addedDelay}),
-                    confirmedDepartureDate: webTrip.primary.confirmedDepartureDate,
-                    originalDate: webTrip.primary.originalDate
-                }
-                : undefined,
-            secondary: webTrip.secondary
-                ? {
-                    az3TripId: webTrip.secondary.az3TripId,
-                    originNode: webTrip.secondary.originNodeId,
-                    destinationNode: webTrip.secondary.destinationNodeId,
-                    shapeId: webTrip.secondary.shapeId,
-                    originRank: webTrip.secondary.originRank,
-                    destinationRank: webTrip.secondary.destinationRank,
-                    fixedTrip: webTrip.secondary.fixedTrip,
-                    ...(!webTrip.secondary.fixedTrip && {addedDelay: webTrip.secondary.addedDelay}),
-                    confirmedDepartureDate: webTrip.secondary.confirmedDepartureDate,
-                    originalDate: webTrip.secondary.originalDate
+        const transitLegsForOption: TripDetail[] = unifiedTrip.legs.map((leg) => ({
+            az3TripId: leg.az3TripId,
+            originNode: leg.originNode,
+            destinationNode: leg.destinationNode,
+            shapeId: leg.shapeId,
+            originRank: leg.originRank,
+            destinationRank: leg.destinationRank,
+            fixedTrip: leg.fixedTrip,
+            ...(!leg.fixedTrip && leg.addedDelay != null ? {addedDelay: leg.addedDelay} : {}),
+            confirmedDepartureDate: leg.confirmedDepartureDate,
+            originalDate: leg.originalDate,
+            tripNodes: leg.tripNodes,
+            transferWalkDuration: leg.transferWalkDuration,
+            raptorFromStopId: leg.raptorFromStopId,
+            raptorToStopId: leg.raptorToStopId,
+            raptorShapeId: leg.raptorShapeId,
+        }));
 
-                }
-                : undefined,
-            tertiary: webTrip.tertiary
-                ? {
-                    az3TripId: webTrip.tertiary.az3TripId,
-                    originNode: webTrip.tertiary.originNodeId,
-                    destinationNode: webTrip.tertiary.destinationNodeId,
-                    shapeId: webTrip.tertiary.shapeId,
-                    originRank: webTrip.tertiary.originRank,
-                    destinationRank: webTrip.tertiary.destinationRank,
-                    fixedTrip: webTrip.tertiary.fixedTrip,
-                    ...(!webTrip.tertiary.fixedTrip && {addedDelay: webTrip.tertiary.addedDelay}),
-                    confirmedDepartureDate: webTrip.tertiary.confirmedDepartureDate,
-                    originalDate: webTrip.tertiary.originalDate
-                }
-                : undefined,
+        webTrip.tripOption = {
+            transitLegs: transitLegsForOption,
+            transferWalkDurations: unifiedTrip.legs
+                .slice(0, -1)
+                .map((leg) => leg.transferWalkDuration ?? 0),
+            raptorTransitLegs: unifiedTrip.raptorTransitLegs,
+            primary: transitLegsForOption[0],
+            secondary: transitLegsForOption[1],
+            tertiary: transitLegsForOption[2],
             tripStartNodeConfirmedDate: webTrip.primary?.confirmedDepartureDate ?? "",
             tripStartNodeConfirmedDepartureDateTime: `${(webTrip.primary?.confirmedDepartureDate ?? "").trim()} ${(webTrip.primary?.originDepartureTime ?? "").trim()}`,
             tripEndNodeConfirmedDateTime: unifiedTrip.tripEndNodeConfirmedDate,
@@ -2556,6 +2778,10 @@ export class TripService {
             originalDepartureTime: unifiedTrip.originalDepartureTime,
             originalArrivalTime: unifiedTrip.originalArrivalTime,
         };
+
+        for (let i = 3; i < transitLegsForOption.length; i++) {
+            (webTrip.tripOption as Record<string, TripDetail>)[this.legKeyFromIndex(i)] = transitLegsForOption[i];
+        }
 
         (webTrip.tripOption as any).searchDepthCode = webTrip.searchDepthCode;
 
@@ -2596,8 +2822,7 @@ export class TripService {
         );
 
         // Apply iOS-specific walk display logic while preserving mode flags from matching.
-        const rideOnDemandThreshold: number = (await new DBSummaryService().getRideOnDemandTriggerDistanceThreshold()).data.rideOnDemandTriggerDistanceThreshold;
-        filteredUnifiedTrips = this.applyiOSWalkLogic(filteredUnifiedTrips, rideOnDemandThreshold);
+        filteredUnifiedTrips = this.applyiOSWalkLogic(filteredUnifiedTrips, ACCESS_EGRESS_RIDE_ON_DEMAND_MILES);
 
         // Now create iosTrips from filteredUnifiedTrips with fares
         const filteredTrips: Array<IOSTripOption> = await Promise.all(
@@ -2766,7 +2991,7 @@ export class TripService {
                 : primaryLeg?.destinationArrivalTime;
 
         for (const leg of unifiedTrip.legs) {
-            iosTrip.trip[leg.legType] = {
+            (iosTrip.trip as unknown as Record<string, unknown>)[leg.legType] = {
                 az3TripId: leg.az3TripId,
                 originNodeId: leg.originNode,
                 destinationNodeId: leg.destinationNode,
@@ -2893,8 +3118,6 @@ export class TripService {
         unifiedTrips: Array<UnifiedTripData>,
         riderFareCategory: string | null
     ): Promise<Array<UnifiedTripData>> {
-        const order = ["primary", "secondary", "tertiary"] as const;
-
         // Patron mapping (agency + patronFareCategory → riderCategoryId)
         const patronFareCategoryMapping = (
             await this.patronFareMappingRepository.findPatronMappings({})
@@ -2915,9 +3138,9 @@ export class TripService {
         await Promise.all(
             unifiedTrips.map(async (unifiedTrip: UnifiedTripData) => {
                 // Sort legs by type
-                unifiedTrip.legs = unifiedTrip.legs.sort((a, b) => {
-                    return order.indexOf(a.legType) - order.indexOf(b.legType);
-                });
+                unifiedTrip.legs = unifiedTrip.legs.sort(
+                    (a, b) => this.legSortIndex(a.legType) - this.legSortIndex(b.legType)
+                );
 
                 for (let i = 0; i < unifiedTrip.legs.length; ++i) {
                     const leg = unifiedTrip.legs[i];
@@ -3363,10 +3586,16 @@ interface UnifiedTripData {
     tripKey?: string;
     originalDepartureTime?: string;
     originalArrivalTime?: string;
+    raptorTransitLegs?: Array<{
+        from_stop_id: string;
+        to_stop_id: string;
+        shape_id?: string;
+        type?: string;
+    }>;
 }
 
 interface UnifiedTripLeg {
-    legType: "primary" | "secondary" | "tertiary";
+    legType: string;
     tripId: string;
     az3TripId: number;
     routeId: string;
@@ -3405,6 +3634,9 @@ interface UnifiedTripLeg {
     addedDelay?: number; // Delay in seconds for flexible routes
     confirmedDepartureDate: string;
     originalDate: string;
+    raptorFromStopId?: string;
+    raptorToStopId?: string;
+    raptorShapeId?: string;
 }
 
 interface UnifiedTrips {

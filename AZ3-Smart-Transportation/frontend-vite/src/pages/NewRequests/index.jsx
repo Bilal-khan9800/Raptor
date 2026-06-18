@@ -276,9 +276,28 @@ const NewRequests = () => {
     const handleCancel = () => setIsOptionsMapModalVisible(false);
 
     const handleOptionDisplayOnModal = (matchingTrip) => {
-        // Send compact payload to map endpoint with rider context.
+        const baseOption = matchingTrip?.tripOption || {};
+        const transitLegs =
+            Array.isArray(baseOption.transitLegs) && baseOption.transitLegs.length > 0
+                ? baseOption.transitLegs
+                : (() => {
+                    const collected = [];
+                    for (let i = 0; i < 32; i++) {
+                        const key =
+                            i === 0 ? "primary" : i === 1 ? "secondary" : i === 2 ? "tertiary" : `leg${i}`;
+                        const leg = baseOption[key];
+                        if (!leg) break;
+                        collected.push(leg);
+                    }
+                    return collected;
+                })();
+
         setTripOption({
-            ...(matchingTrip?.tripOption || {}),
+            ...baseOption,
+            transitLegs,
+            transferWalkDurations:
+                baseOption.transferWalkDurations ??
+                transitLegs.slice(0, -1).map((leg) => leg.transferWalkDuration ?? 0),
             riderOriginNode:
                 matchingTrip?.riderOriginAgencyNode ??
                 requestData?.riderOriginNode ??

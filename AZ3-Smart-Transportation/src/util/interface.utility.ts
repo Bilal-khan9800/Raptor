@@ -639,6 +639,13 @@ export interface ClassifiedTrip {
     tripKey?: string;
     originalDepartureTime?: string;
     originalArrivalTime?: string;
+    /** RAPTOR transit legs in order (for map geometry). */
+    raptorTransitLegs?: Array<{
+        from_stop_id: string;
+        to_stop_id: string;
+        shape_id?: string;
+        type?: string;
+    }>;
 }
 
 export interface ClassifiedTripLeg {
@@ -689,6 +696,19 @@ export interface TripOption {
     primary?: TripDetail;
     secondary?: TripDetail;
     tertiary?: TripDetail;
+    /** Additional transit legs beyond tertiary (leg3, leg4, …). */
+    [legKey: `leg${number}`]: TripDetail | undefined;
+    /** All transit legs in order — preferred for RAPTOR multi-transfer display. */
+    transitLegs?: TripDetail[];
+    /** Walk/drive time (minutes) between consecutive transit legs. */
+    transferWalkDurations?: number[];
+    /** RAPTOR legs for map geometry fallback. */
+    raptorTransitLegs?: Array<{
+        from_stop_id: string;
+        to_stop_id: string;
+        shape_id?: string;
+        type?: string;
+    }>;
     // renderDriverTrip?: boolean; // In the web version, we can see complete driver trip and only rider trip.
     // In case if we have to render a driver trip, we make this true.
     // In case it is false, it will only render rider trips.
@@ -793,6 +813,12 @@ export interface TripDetail {
 
     vehicleDescription?: string;
     vehicleCapacity?: number;
+    tripNodes?: Array<TripNodeAssociatedTripDto>;
+    transferWalkDuration?: number;
+    /** RAPTOR stop/shape metadata for map display. */
+    raptorFromStopId?: string;
+    raptorToStopId?: string;
+    raptorShapeId?: string;
 }
 
 export interface CalculatedTrip {
@@ -1026,6 +1052,11 @@ export interface OsrmCoordinates {
 
     primaryToSecondaryWalk?: Array<[number, number]>;
     secondaryToTertiaryWalk?: Array<[number, number]>;
+
+    /** N transit leg polylines (supports >3 legs). */
+    transitLegs?: Array<Array<[number, number]>>;
+    /** Walk lines between consecutive transit legs. */
+    transferWalks?: Array<Array<[number, number]>>;
 
     riderOriginWalk?: Array<[number, number]>;
     riderDestinationWalk?: Array<[number, number]>;

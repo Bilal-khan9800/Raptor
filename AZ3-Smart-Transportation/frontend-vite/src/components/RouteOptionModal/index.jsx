@@ -30,6 +30,22 @@ const TripOptionModal = ({
     const nodeSelectionLayerHandlersRef = useRef({});
 
     // Trip colors centralized for maintainability
+    const legKeyFromIndex = (index) => {
+        if (index === 0) return "primary";
+        if (index === 1) return "secondary";
+        if (index === 2) return "tertiary";
+        return `leg${index}`;
+    };
+
+    const EXTRA_LEG_COLORS = [
+        "#FF8800",
+        "#8800FF",
+        "#00FFFF",
+        "#FF00FF",
+        "#888800",
+        "#008888",
+    ];
+
     const tripColors = {
         primary: "#00FF00",
         secondary: "#0000FF",
@@ -38,6 +54,85 @@ const TripOptionModal = ({
         primaryToSecondaryWalk: "#000000",
         riderOriginWalk: "#000000",
         riderDestinationWalk: "#000000",
+    };
+
+    const colorForLegKey = (legKey) => {
+        if (tripColors[legKey]) return tripColors[legKey];
+        const match = /^leg(\d+)$/.exec(legKey);
+        if (match) {
+            const idx = Number(match[1]) - 3;
+            return EXTRA_LEG_COLORS[idx % EXTRA_LEG_COLORS.length];
+        }
+        return "#000000";
+    };
+
+    const collectMapSegments = (detail) => {
+        if (!detail || typeof detail !== "object") return [];
+
+        const segments = [];
+        if (Array.isArray(detail.transitLegs) && detail.transitLegs.length > 0) {
+            detail.transitLegs.forEach((coords, index) => {
+                segments.push({
+                    id: `${legKeyFromIndex(index)}-trip`,
+                    data: coords,
+                    color: colorForLegKey(legKeyFromIndex(index)),
+                    dashed: false,
+                });
+            });
+        } else {
+            for (let i = 0; i < 32; i++) {
+                const key = legKeyFromIndex(i);
+                const coords = detail[key];
+                if (!coords) break;
+                segments.push({
+                    id: `${key}-trip`,
+                    data: coords,
+                    color: colorForLegKey(key),
+                    dashed: false,
+                });
+            }
+        }
+
+        if (Array.isArray(detail.transferWalks) && detail.transferWalks.length > 0) {
+            detail.transferWalks.forEach((coords, index) => {
+                segments.push({
+                    id: `transfer-walk-${index}-trip`,
+                    data: coords,
+                    color: "#000000",
+                    dashed: true,
+                });
+            });
+        } else {
+            ["primaryToSecondaryWalk", "secondaryToTertiaryWalk"].forEach((key) => {
+                if (detail[key]) {
+                    segments.push({
+                        id: `${key}-trip`,
+                        data: detail[key],
+                        color: "#000000",
+                        dashed: true,
+                    });
+                }
+            });
+        }
+
+        if (detail.riderOriginWalk) {
+            segments.push({
+                id: "riderOriginWalk-trip",
+                data: detail.riderOriginWalk,
+                color: "#000000",
+                dashed: true,
+            });
+        }
+        if (detail.riderDestinationWalk) {
+            segments.push({
+                id: "riderDestinationWalk-trip",
+                data: detail.riderDestinationWalk,
+                color: "#000000",
+                dashed: true,
+            });
+        }
+
+        return segments;
     };
 
     useEffect(() => {
@@ -201,21 +296,12 @@ const TripOptionModal = ({
                 .filter(Boolean);
         };
 
-        const trips = [
-            "primary",
-            "secondary",
-            "tertiary",
-            "primaryToSecondaryWalk",
-            "secondaryToTertiaryWalk",
-            "riderOriginWalk",
-            "riderDestinationWalk",
-        ];
+        const segments = collectMapSegments(tripDetail);
         const bounds = new mapboxgl.LngLatBounds();
         let hasTrips = false;
 
-        trips.forEach((tripType) => {
-            const tripData = normalizeCoordinates(tripDetail[tripType]);
-            const tripId = `${tripType}-trip`;
+        segments.forEach(({id: tripId, data, color, dashed}) => {
+            const tripData = normalizeCoordinates(data);
 
             if (mapInstance.getLayer(tripId)) {
                 mapInstance.removeLayer(tripId);
@@ -226,7 +312,6 @@ const TripOptionModal = ({
 
             if (tripData.length >= 2) {
                 hasTrips = true;
-                const color = tripColors[tripType] || "#000000";
 
                 const lineStringData = {
                     type: "Feature",
@@ -246,12 +331,7 @@ const TripOptionModal = ({
                     paint: {
                         "line-color": color,
                         "line-width": 4,
-                        ...([
-                            "secondaryToTertiaryWalk",
-                            "primaryToSecondaryWalk",
-                            "riderOriginWalk",
-                            "riderDestinationWalk",
-                        ].includes(tripType) && {"line-dasharray": [1, 1]}),
+                        ...(dashed && {"line-dasharray": [1, 1]}),
                     },
                 });
 
@@ -324,21 +404,11 @@ const TripOptionModal = ({
     const addOriginAndDestinationMarkers = () => {
         if (!mapInstance || !tripDetail) return;
 
-        // Ordered segments: first to last for origin, last to first for destination
-        const orderedSegments = [
-            "riderOriginWalk",
-            "primary",
-            "primaryToSecondaryWalk",
-            "secondary",
-            "secondaryToTertiaryWalk",
-            "tertiary",
-            "riderDestinationWalk",
-        ];
+        const orderedSegments = collectMapSegments(tripDetail).map((segment) => segment.data);
 
         // Find the first coordinate of the entire trip (origin)
         let originCoord = null;
-        for (const seg of orderedSegments) {
-            const segData = tripDetail[seg];
+        for (const segData of orderedSegments) {
             if (segData && segData.length > 0) {
                 originCoord = segData[0];
                 break;
@@ -347,8 +417,7 @@ const TripOptionModal = ({
 
         // Find the last coordinate of the entire trip (destination)
         let destinationCoord = null;
-        for (const seg of [...orderedSegments].reverse()) {
-            const segData = tripDetail[seg];
+        for (const segData of [...orderedSegments].reverse()) {
             if (segData && segData.length > 0) {
                 destinationCoord = segData[segData.length - 1];
                 break;
@@ -388,11 +457,19 @@ const TripOptionModal = ({
 
         const newPotentialMarkers = [];
 
-        // Check all trip legs (primary, secondary, tertiary)
-        const legs = ["primary", "secondary", "tertiary"];
+        const legs = [];
+        if (Array.isArray(tripOption.transitLegs) && tripOption.transitLegs.length > 0) {
+            tripOption.transitLegs.forEach((leg) => legs.push(leg));
+        } else {
+            for (let i = 0; i < 32; i++) {
+                const key = legKeyFromIndex(i);
+                const leg = tripOption[key];
+                if (!leg) break;
+                legs.push(leg);
+            }
+        }
 
-        legs.forEach((legType) => {
-            const leg = tripOption[legType];
+        legs.forEach((leg) => {
             if (leg && leg.tripNodes) {
                 // Add markers for POTENTIAL nodes only
                 leg.tripNodes.forEach((node) => {
