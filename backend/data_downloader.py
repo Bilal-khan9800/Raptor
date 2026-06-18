@@ -4,7 +4,7 @@ import io
 import os
 from concurrent.futures import ThreadPoolExecutor
 
-from config import CONFIG
+from config import CONFIG, GTFS_DATA_DIR
 
 # API key must be supplied via the TRANSIT_API_KEY environment variable (or .env).
 API_KEY = os.environ.get("TRANSIT_API_KEY", "")
@@ -12,7 +12,7 @@ OPERATORS = [
     "CE", "SS", "PE", "SR", "SA", "CT", "MA", "CM", "BA", "CC", "SC", "SM", "AC", "EE", "GP", "SF"
 ]
 BASE_URL = "http://api.511.org/transit/datafeeds"
-DATA_DIR = CONFIG.DATA_DIR
+DATA_DIR = str(GTFS_DATA_DIR)
 
 def download_operator_gtfs(operator_id):
     print(f"Downloading GTFS for {operator_id}...")

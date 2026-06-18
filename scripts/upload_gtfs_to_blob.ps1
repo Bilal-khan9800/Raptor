@@ -44,8 +44,12 @@ foreach ($op in $operators) {
     foreach ($file in $files) {
         $pathname = "$Prefix/$($op.Name)/$($file.Name)"
         Write-Host "  -> $pathname"
-        $output = vercel blob put $file.FullName --pathname $pathname --access private --rw-token $env:BLOB_READ_WRITE_TOKEN 2>&1
-        if ($LASTEXITCODE -ne 0) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $output = vercel blob put $file.FullName --pathname $pathname --access private --rw-token $env:BLOB_READ_WRITE_TOKEN 2>&1 | Out-String
+        $exit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($exit -ne 0) {
             $output | Write-Host
             $failed++
             continue
