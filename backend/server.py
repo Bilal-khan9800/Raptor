@@ -56,9 +56,12 @@ def _load_gtfs() -> None:
         if CONFIG.CARPOOL_ENABLED:
             carpool_service = CarpoolService(router_instance)
             try:
-                asyncio.run(carpool_service.load(stops_cache))
+                if CONFIG.CARPOOL_CLEAR_ON_STARTUP:
+                    asyncio.run(carpool_service.clear_all())
+                else:
+                    asyncio.run(carpool_service.load(stops_cache))
             except Exception as exc:
-                print(f"[carpool] load failed: {exc}")
+                print(f"[carpool] init failed: {exc}")
     except Exception as exc:
         import traceback
         print(f"ERROR LOADING DATA: {exc}")

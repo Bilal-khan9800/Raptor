@@ -34,6 +34,17 @@ def _resolve_gtfs_data_dir() -> Path:
     return BACKEND_DIR / "gtfs_data"
 
 
+def _resolve_carpool_persist_path() -> Path:
+    """Writable carpool JSON persistence path."""
+    raw = os.environ.get("CARPOOL_PERSIST_PATH", "").strip()
+    if raw:
+        p = Path(raw)
+        return p if p.is_absolute() else BACKEND_DIR / p
+    if os.environ.get("VERCEL"):
+        return Path("/tmp/carpool_rides.json")
+    return BACKEND_DIR / "carpool_rides.json"
+
+
 # --------------------------------------------------------------------------- #
 # Minimal .env loader (no python-dotenv dependency required)
 # --------------------------------------------------------------------------- #
@@ -75,6 +86,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 GTFS_DATA_DIR = _resolve_gtfs_data_dir()
+CARPOOL_PERSIST_PATH = _resolve_carpool_persist_path()
 
 
 # --------------------------------------------------------------------------- #
@@ -111,6 +123,8 @@ class Config:
     # ----- Paths / server ------------------------------------------------- #
     DATA_DIR: str = str(GTFS_DATA_DIR)
     GTFS_BLOB_URL: str = _get_str("GTFS_BLOB_URL", "")
+    GTFS_BLOB_BASE_URL: str = _get_str("GTFS_BLOB_BASE_URL", "")
+    GTFS_BLOB_PREFIX: str = _get_str("GTFS_BLOB_PREFIX", "gtfs")
     HOST: str = _get_str("RAPTOR_HOST", "127.0.0.1")
     PORT: int = _get_int("RAPTOR_PORT", 5003)
     CORS_ORIGINS: str = _get_str("RAPTOR_CORS_ORIGINS", "*")
@@ -138,11 +152,9 @@ class Config:
     # scheduled departure, the driver waits up to this many seconds. The whole
     # downstream schedule then shifts by that wait (shown as a delay).
     CARPOOL_MAX_WAIT_SEC: int = _get_int("CARPOOL_MAX_WAIT_SEC", 600)
-    # On-disk persistence (JSON). Cleared via DELETE /api/carpool/rides.
-    CARPOOL_PERSIST_PATH: str = _get_str(
-        "CARPOOL_PERSIST_PATH",
-        os.path.join(os.path.dirname(__file__), "carpool_rides.json"),
-    )
+    # On-disk persistence (JSON). Cleared on each server start by default.
+    CARPOOL_PERSIST_PATH: str = str(CARPOOL_PERSIST_PATH)
+    CARPOOL_CLEAR_ON_STARTUP: bool = _get_bool("CARPOOL_CLEAR_ON_STARTUP", True)
     # Speed fallback if OSRM is unreachable (km/h).
     CARPOOL_FALLBACK_KMH: float = _get_float("CARPOOL_FALLBACK_KMH", 32.0)
 

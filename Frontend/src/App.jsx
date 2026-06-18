@@ -299,9 +299,11 @@ function App() {
   const refreshCarpoolRides = async () => {
       try {
           const res = await axios.get(`${API_BASE}/carpool/rides`);
-          setActiveRides(Array.isArray(res.data) ? res.data : []);
+          const rides = Array.isArray(res.data) ? res.data : [];
+          setActiveRides(rides.filter(r => r.status === 'active'));
       } catch (err) {
           console.error('Failed to load carpool rides', err);
+          setActiveRides([]);
       }
   };
 

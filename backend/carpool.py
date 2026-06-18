@@ -33,6 +33,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, asdict, field
+from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 from config import CONFIG
@@ -261,6 +262,21 @@ class CarpoolService:
             return False
 
     # ---- persistence -------------------------------------------------- #
+    async def clear_all(self) -> None:
+        """Remove every carpool ride from memory, router, and disk."""
+        async with self._lock:
+            for ride in list(self.rides.values()):
+                if ride.status == "active":
+                    self.router.remove_ride(ride.route_id)
+            self.rides.clear()
+            try:
+                path = Path(self.persist_path)
+                if path.is_file():
+                    path.unlink()
+            except OSError as exc:
+                print(f"[carpool] could not delete persist file: {exc}")
+            print("[carpool] cleared all rides (fresh start)")
+
     async def load(self, stops_cache=None) -> int:
         if not os.path.exists(self.persist_path):
             return 0
@@ -309,7 +325,11 @@ class CarpoolService:
 
     # ---- public API --------------------------------------------------- #
     def list_rides(self, stops_cache) -> list:
-        return [r.to_public(stops_cache) for r in self.rides.values()]
+        return [
+            r.to_public(stops_cache)
+            for r in self.rides.values()
+            if r.status == "active"
+        ]
 
     async def cancel_ride(self, ride_id: str) -> bool:
         async with self._lock:
