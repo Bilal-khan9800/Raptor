@@ -12,9 +12,12 @@ Design goals:
 
 import os
 from datetime import datetime
+from pathlib import Path
 from pytz import timezone
 
 CALIF_TZ = timezone("America/Los_Angeles")
+BACKEND_DIR = Path(__file__).resolve().parent
+GTFS_DATA_DIR = BACKEND_DIR / "gtfs_data"
 
 
 # --------------------------------------------------------------------------- #
@@ -90,10 +93,8 @@ class Config:
     """Immutable-ish container for all runtime configuration."""
 
     # ----- Paths / server ------------------------------------------------- #
-    DATA_DIR: str = _get_str(
-        "RAPTOR_DATA_DIR",
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gtfs_data"),
-    )
+    DATA_DIR: str = str(GTFS_DATA_DIR)
+    GTFS_BLOB_URL: str = _get_str("GTFS_BLOB_URL", "")
     HOST: str = _get_str("RAPTOR_HOST", "127.0.0.1")
     PORT: int = _get_int("RAPTOR_PORT", 5003)
     CORS_ORIGINS: str = _get_str("RAPTOR_CORS_ORIGINS", "*")

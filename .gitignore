@@ -27,6 +27,7 @@
 
 # Environment and OS
 .env
+.env.vercel.local
 .venv/
 env/
 venv/
@@ -35,4 +36,4 @@ Thumbs.db
 
 # Logs
 *.log
-/AZ3-Smart-Transportation/dist
+.vercel

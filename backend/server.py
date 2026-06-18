@@ -9,7 +9,6 @@ The hot path supports four request shapes:
 """
 
 import asyncio
-from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -22,11 +21,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from config import CONFIG, CALIF_TZ
+from config import CONFIG, CALIF_TZ, GTFS_DATA_DIR
 from raptor_engine import load_all_data, RaptorRouter
 from carpool import CarpoolService
-from osrm_client import close_all as close_osrm
 from address_search import EndPoint, build_seeds, compute_walking_legs_batch
+from gtfs_blob import ensure_gtfs_data
 import geocoding
 
 # --------------------------------------------------------------------------- #
@@ -41,13 +40,14 @@ data_loaded = False
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
 
 
-async def _load_data_task():
-    """Load GTFS once at startup (off the event loop thread)."""
+def _load_gtfs() -> None:
+    """Load GTFS from backend/gtfs_data at startup."""
     global router_instance, carpool_service, stops_cache, shapes_cache, data_loaded
     try:
-        print("--- LOADING GTFS (service-day filtered, in-memory) ---")
-        stops, routes, trips, shapes = await asyncio.to_thread(load_all_data, CONFIG.DATA_DIR)
-        router_instance = await asyncio.to_thread(RaptorRouter, stops, routes, trips, shapes)
+        ensure_gtfs_data()
+        print(f"--- LOADING GTFS from {GTFS_DATA_DIR} ---")
+        stops, routes, trips, shapes = load_all_data(str(GTFS_DATA_DIR))
+        router_instance = RaptorRouter(stops, routes, trips, shapes)
         stops_cache = stops
         shapes_cache = shapes
         data_loaded = True
@@ -56,29 +56,18 @@ async def _load_data_task():
         if CONFIG.CARPOOL_ENABLED:
             carpool_service = CarpoolService(router_instance)
             try:
-                await carpool_service.load(stops_cache)
+                asyncio.run(carpool_service.load(stops_cache))
             except Exception as exc:
                 print(f"[carpool] load failed: {exc}")
-
-        await sio.emit("sync_complete", {"total_stops": len(stops)})
     except Exception as exc:
         import traceback
         print(f"ERROR LOADING DATA: {exc}")
         traceback.print_exc()
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    print("--- RAPTOR SERVER (Range RAPTOR + Address + Carpool, in-memory) ---")
-    asyncio.create_task(_load_data_task())
-    try:
-        yield
-    finally:
-        await close_osrm()
-        await geocoding.close()
+_load_gtfs()
 
-
-app = FastAPI(lifespan=lifespan)
+app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in CONFIG.CORS_ORIGINS.split(",")] if CONFIG.CORS_ORIGINS != "*" else ["*"],
