@@ -4,6 +4,8 @@
   "description": "Standalone Raptor app (separate ports from AZ3-Smart-Transportation)",
   "scripts": {
     "dev:backend": "npm run dev --prefix backend",
-    "dev:frontend": "npm run dev --prefix Frontend"
+    "dev:frontend": "npm run dev --prefix Frontend",
+    "build:frontend": "npm run build --prefix Frontend",
+    "build:serve": "npm run build --prefix Frontend && node scripts/copy-frontend-dist.cjs"
   }
 }

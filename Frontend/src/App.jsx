@@ -11,8 +11,18 @@ if (!MAPBOX_TOKEN) {
 }
 mapboxgl.accessToken = MAPBOX_TOKEN;
 
-const API_HOST = import.meta.env.VITE_RAPTOR_API_URL || 'http://127.0.0.1:5003';
+const API_HOST = (import.meta.env.VITE_RAPTOR_API_URL || 'http://127.0.0.1:5004').replace(/\/$/, '');
 const API_BASE = `${API_HOST}/api`;
+
+const loadStopsOnMap = async (mapInstance) => {
+    if (!mapInstance?.getSource('all-stops')) return;
+    try {
+        const res = await axios.get(`${API_BASE}/all-stops-geojson`);
+        mapInstance.getSource('all-stops').setData(res.data);
+    } catch (err) {
+        console.error('Failed to load stops on map', err);
+    }
+};
 
 // ----- Constants ---------------------------------------------------------- //
 const EMPTY_ENDPOINT = Object.freeze({
@@ -84,7 +94,7 @@ function App() {
     map.current.on('load', () => {
         map.current.addSource('all-stops', {
             type: 'geojson',
-            data: `${API_BASE}/all-stops-geojson`,
+            data: { type: 'FeatureCollection', features: [] },
             cluster: true,
             clusterMaxZoom: 14,
             clusterRadius: 50,
@@ -201,6 +211,8 @@ function App() {
             layout: { 'line-join': 'round', 'line-cap': 'round' },
         });
 
+        loadStopsOnMap(map.current);
+
         // ----- Node click (only honoured for endpoints in 'node' mode) --- //
         map.current.on('click', 'unclustered-point', (e) => {
             const feature = e.features[0];
@@ -283,6 +295,9 @@ function App() {
           if (res.data?.california_date) setServiceDate(res.data.california_date);
           setSearchDepartureFixed(Boolean(res.data?.search_departure_fixed));
           setPlacesEnabled(Boolean(res.data?.places_enabled));
+          if (res.data?.data_loaded && map.current?.getSource('all-stops')) {
+              loadStopsOnMap(map.current);
+          }
       } catch (e) {
           console.error("Status fetch failed", e);
       }
@@ -663,12 +678,7 @@ function App() {
           socket.on('connect', () => console.log('Connected to socket server'));
           socket.on('sync_complete', (data) => {
               console.log('Sync Complete Event Received:', data);
-              axios.get(`${API_BASE}/all-stops-geojson`).then(res => {
-                  if (map.current) {
-                      const source = map.current.getSource('all-stops');
-                      if (source) source.setData(res.data);
-                  }
-              }).catch(err => console.error("Failed to refresh stops after sync", err));
+              if (map.current) loadStopsOnMap(map.current);
           });
           return () => { socket.disconnect(); };
       });

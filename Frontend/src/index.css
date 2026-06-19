@@ -53,6 +53,126 @@ body {
   background-color: #000;
 }
 
+.map-toolbar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.map-style-group {
+  display: flex;
+  gap: 4px;
+  background: rgba(15, 15, 15, 0.85);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  padding: 4px;
+}
+
+.map-style-btn,
+.streetview-toggle {
+  border: none;
+  background: transparent;
+  color: #ccc;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 8px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.map-style-btn:hover,
+.streetview-toggle:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.map-style-btn.active,
+.streetview-toggle.active {
+  background: linear-gradient(135deg, #00f2fe 0%, #4facfe 100%);
+  color: #000;
+}
+
+.streetview-toggle {
+  background: rgba(15, 15, 15, 0.85);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.streetview-panel {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: min(420px, calc(100% - 24px));
+  height: min(320px, 45vh);
+  z-index: 6;
+  background: rgba(10, 10, 10, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+}
+
+.streetview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.streetview-close {
+  border: none;
+  background: transparent;
+  color: #aaa;
+  font-size: 1.4rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.streetview-close:hover { color: #fff; }
+
+.streetview-body {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.streetview-body iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.streetview-message {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  padding: 16px;
+  text-align: center;
+  font-size: 0.85rem;
+  color: #aaa;
+}
+
+.streetview-message a {
+  color: #4facfe;
+  font-weight: 600;
+}
+
 h1 {
   font-size: 2.4rem;
   margin: 0 0 4px 0;

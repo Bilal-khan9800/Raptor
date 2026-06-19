@@ -20,13 +20,7 @@ BACKEND_DIR = Path(__file__).resolve().parent
 
 
 def _resolve_gtfs_data_dir() -> Path:
-    """
-    Writable GTFS directory.
-
-    Vercel serverless mounts /var/task read-only; use /tmp there.
-    """
-    if os.environ.get("VERCEL"):
-        return Path("/tmp/gtfs_data")
+    """GTFS directory next to server.py (override with RAPTOR_DATA_DIR)."""
     raw = os.environ.get("RAPTOR_DATA_DIR", "").strip()
     if raw:
         candidate = Path(raw)
@@ -35,13 +29,10 @@ def _resolve_gtfs_data_dir() -> Path:
 
 
 def _resolve_carpool_persist_path() -> Path:
-    """Writable carpool JSON persistence path."""
     raw = os.environ.get("CARPOOL_PERSIST_PATH", "").strip()
     if raw:
         p = Path(raw)
         return p if p.is_absolute() else BACKEND_DIR / p
-    if os.environ.get("VERCEL"):
-        return Path("/tmp/carpool_rides.json")
     return BACKEND_DIR / "carpool_rides.json"
 
 
@@ -122,9 +113,6 @@ class Config:
 
     # ----- Paths / server ------------------------------------------------- #
     DATA_DIR: str = str(GTFS_DATA_DIR)
-    GTFS_BLOB_URL: str = _get_str("GTFS_BLOB_URL", "")
-    GTFS_BLOB_BASE_URL: str = _get_str("GTFS_BLOB_BASE_URL", "")
-    GTFS_BLOB_PREFIX: str = _get_str("GTFS_BLOB_PREFIX", "gtfs")
     HOST: str = _get_str("RAPTOR_HOST", "127.0.0.1")
     PORT: int = _get_int("RAPTOR_PORT", 5003)
     CORS_ORIGINS: str = _get_str("RAPTOR_CORS_ORIGINS", "*")

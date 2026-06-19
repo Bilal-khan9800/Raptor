@@ -378,3 +378,50 @@ async def reverse_geocode(lat: float, lon: float) -> Optional[str]:
     if not results:
         return None
     return results[0].get("formatted_address") or None
+
+
+# --------------------------------------------------------------------------- #
+# Street View
+# --------------------------------------------------------------------------- #
+_STREETVIEW_META = "https://maps.googleapis.com/maps/api/streetview/metadata"
+
+
+async def streetview_info(lat: float, lon: float) -> dict:
+    """Return embed + fallback URLs for Google Street View at a point."""
+    maps_url = f"https://www.google.com/maps/@?api=1&map_action=pano&viewpoint={lat},{lon}"
+    key = (CONFIG.GOOGLE_MAPS_API_KEY or "").strip()
+    if not key:
+        return {
+            "available": False,
+            "embed_url": None,
+            "maps_url": maps_url,
+            "lat": lat,
+            "lon": lon,
+        }
+    client = await _http()
+    resp = await client.get(
+        _STREETVIEW_META,
+        params={"location": f"{lat},{lon}", "key": key},
+    )
+    if resp.status_code != 200:
+        raise GeocodingError(f"Street View metadata HTTP {resp.status_code}")
+    data = resp.json() or {}
+    if data.get("status") != "OK":
+        return {
+            "available": False,
+            "embed_url": None,
+            "maps_url": maps_url,
+            "lat": lat,
+            "lon": lon,
+        }
+    embed_url = (
+        f"https://www.google.com/maps/embed/v1/streetview"
+        f"?key={key}&location={lat},{lon}&heading=0&pitch=0&fov=80"
+    )
+    return {
+        "available": True,
+        "embed_url": embed_url,
+        "maps_url": maps_url,
+        "lat": lat,
+        "lon": lon,
+    }
