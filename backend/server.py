@@ -379,6 +379,9 @@ def _journey_is_acceptable(legs) -> bool:
 async def get_status():
     now = CONFIG.now_california()
     win_start, win_end = CONFIG.window_bounds()
+    default_dep = CONFIG.DEFAULT_DEPARTURE
+    if len(default_dep.split(":")) == 2:
+        default_dep = f"{default_dep}:00"
     return {
         "server_time": now.strftime("%H:%M:%S"),
         "california_date": CONFIG.today_california().isoformat(),
@@ -390,6 +393,7 @@ async def get_status():
         "window_filters_by": "journey_start_time",
         "leave_now": CONFIG.LEAVE_NOW,
         "search_departure": CONFIG.anchor_time_label() if not CONFIG.LEAVE_NOW else None,
+        "default_departure": default_dep[:5] if not CONFIG.LEAVE_NOW else None,
         "search_departure_fixed": not CONFIG.LEAVE_NOW,
         "data_loaded": data_loaded,
         "max_transfers": CONFIG.MAX_TRANSFERS,
@@ -403,6 +407,25 @@ async def get_status():
         "early_stop_extra_rounds": CONFIG.EARLY_STOP_EXTRA_ROUNDS,
         "places_enabled": geocoding.geocoding_available(),
         "service_day_filter": CONFIG.SERVICE_DAY_FILTER,
+    }
+
+
+@app.get("/api/window-for-departure")
+async def window_for_departure(departure: str):
+    """Preview the search window for a user-chosen departure time (PT)."""
+    try:
+        dep_sec = _parse_hms(departure)
+    except (ValueError, IndexError):
+        return JSONResponse({"error": "Invalid departure time. Use HH:MM or HH:MM:SS."},
+                            status_code=400)
+    win_start, win_end = CONFIG.window_bounds(dep_sec)
+    return {
+        "departure": departure,
+        "departure_sec": dep_sec,
+        "search_window": CONFIG.window_label(dep_sec),
+        "window_anchor": CONFIG.anchor_time_label(dep_sec),
+        "window_start_sec": win_start,
+        "window_end_sec": win_end,
     }
 
 

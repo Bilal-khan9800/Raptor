@@ -153,16 +153,15 @@ class Config:
     DEFAULT_DEPARTURE: str = _get_str("RAPTOR_DEFAULT_DEPARTURE", "21:00:00")
 
     # ----- Dynamic time window (search-space reduction) ------------------- #
-    # Range RAPTOR enumerates journeys whose FIRST transit departure falls in:
-    #   [anchor - BEFORE, anchor + AFTER]
-    # where anchor = current California time floored to the hour when
-    # ROUND_DOWN_TO_HOUR=true.
+    # Leave-now mode: Range RAPTOR enumerates journeys whose FIRST transit
+    # departure falls in [anchor - BEFORE, anchor + AFTER] where anchor is
+    # current California time floored to the hour when ROUND_DOWN_TO_HOUR=true.
     #
-    # Example (BEFORE=1h, AFTER=2h, now=12:15 PT):
-    #   anchor 12:00 -> window 11:00 - 14:00 (3-hour window).
-    # Only journey START times are filtered; arrival/end time is ignored.
+    # Fixed / user-entered departure: window is exactly [departure, departure + 1h].
+    # Example: departure 08:15 -> search window 08:15 - 09:15.
     TIME_WINDOW_BEFORE_SEC: int = _get_int("RAPTOR_WINDOW_BEFORE_SEC", 3600)   # 1 hour
     TIME_WINDOW_AFTER_SEC: int = _get_int("RAPTOR_WINDOW_AFTER_SEC", 7200)     # 2 hours
+    FIXED_DEPARTURE_WINDOW_SEC: int = _get_int("RAPTOR_FIXED_DEPARTURE_WINDOW_SEC", 3600)
 
     # Anchor the window on California time floored to the hour, then apply
     # BEFORE/AFTER around that anchor (not around raw now).
@@ -325,12 +324,16 @@ class Config:
         return h * 3600 + m * 60 + s
 
     @classmethod
-    def anchor_seconds(cls) -> int:
+    def anchor_seconds(cls, departure_seconds: int | None = None) -> int:
         """
         Window anchor: the current time (or fixed departure) optionally floored
-        to the start of the hour.
+        to the start of the hour. Pass departure_seconds to anchor on an
+        explicit user-chosen departure instead of the server default.
         """
-        base = cls.now_seconds() if cls.LEAVE_NOW else cls.departure_seconds()
+        if departure_seconds is not None:
+            base = int(departure_seconds)
+        else:
+            base = cls.now_seconds() if cls.LEAVE_NOW else cls.departure_seconds()
         if cls.ROUND_DOWN_TO_HOUR:
             base = (base // 3600) * 3600
         return base
@@ -343,8 +346,20 @@ class Config:
         s = int(parts[2]) if len(parts) > 2 else 0
         return h * 3600 + m * 60 + s
 
+    @staticmethod
+    def _seconds_to_hm(sec: int) -> str:
+        sec %= Config.SECONDS_PER_DAY
+        return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}"
+
     @classmethod
-    def window_bounds(cls) -> tuple:
+    def _fixed_departure_seconds(cls, departure_seconds: int | None = None) -> int:
+        """Exact departure instant for fixed / user-entered searches."""
+        if departure_seconds is not None:
+            return int(departure_seconds)
+        return cls.departure_seconds()
+
+    @classmethod
+    def window_bounds(cls, departure_seconds: int | None = None) -> tuple:
         """
         Return (win_start, win_end) in seconds since midnight.
 
@@ -356,25 +371,24 @@ class Config:
                 cls._hms_to_seconds(cls.TEST_WINDOW_START),
                 cls._hms_to_seconds(cls.TEST_WINDOW_END),
             )
-        anchor = cls.anchor_seconds()
-        return anchor - cls.TIME_WINDOW_BEFORE_SEC, anchor + cls.TIME_WINDOW_AFTER_SEC
+        if cls.LEAVE_NOW and departure_seconds is None:
+            anchor = cls.anchor_seconds()
+            return anchor - cls.TIME_WINDOW_BEFORE_SEC, anchor + cls.TIME_WINDOW_AFTER_SEC
+        dep = cls._fixed_departure_seconds(departure_seconds)
+        return dep, dep + cls.FIXED_DEPARTURE_WINDOW_SEC
 
     @classmethod
-    def anchor_time_label(cls) -> str:
-        """Human-readable rounded-hour anchor, e.g. '12:00'."""
-        anchor = cls.anchor_seconds() % cls.SECONDS_PER_DAY
-        return f"{anchor // 3600:02d}:{(anchor % 3600) // 60:02d}"
+    def anchor_time_label(cls, departure_seconds: int | None = None) -> str:
+        """Human-readable window start / departure anchor."""
+        if cls.LEAVE_NOW and departure_seconds is None:
+            return cls._seconds_to_hm(cls.anchor_seconds())
+        return cls._seconds_to_hm(cls._fixed_departure_seconds(departure_seconds))
 
     @classmethod
-    def window_label(cls) -> str:
+    def window_label(cls, departure_seconds: int | None = None) -> str:
         """Human-readable departure search window, e.g. '11:00 - 14:00'."""
-        start, end = cls.window_bounds()
-
-        def fmt(sec: int) -> str:
-            sec %= cls.SECONDS_PER_DAY
-            return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}"
-
-        return f"{fmt(start)} - {fmt(end)}"
+        start, end = cls.window_bounds(departure_seconds)
+        return f"{cls._seconds_to_hm(start)} - {cls._seconds_to_hm(end)}"
 
 
 CONFIG = Config()

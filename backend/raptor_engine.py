@@ -644,13 +644,17 @@ class RaptorRouter:
         if departure_time_seconds is None and window_before is None and window_after is None:
             win_start, win_end = CONFIG.window_bounds()
             seed = win_start
-        else:
-            dep = CONFIG.departure_seconds() if departure_time_seconds is None else departure_time_seconds
+        elif window_before is not None or window_after is not None:
+            dep = (CONFIG.departure_seconds() if departure_time_seconds is None
+                   else int(departure_time_seconds))
             before = CONFIG.TIME_WINDOW_BEFORE_SEC if window_before is None else window_before
             after = CONFIG.TIME_WINDOW_AFTER_SEC if window_after is None else window_after
             win_start = dep - before
             win_end = dep + after
             seed = dep
+        else:
+            win_start, win_end = CONFIG.window_bounds(departure_time_seconds)
+            seed = win_start
 
         cache_key = None
         if CONFIG.QUERY_CACHE_ENABLED:
@@ -722,7 +726,7 @@ class RaptorRouter:
         if departure_time_seconds is None and window_before is None and window_after is None:
             win_start, win_end = CONFIG.window_bounds()
             seed = win_start
-        else:
+        elif window_before is not None or window_after is not None:
             dep = (CONFIG.departure_seconds() if departure_time_seconds is None
                    else int(departure_time_seconds))
             before = CONFIG.TIME_WINDOW_BEFORE_SEC if window_before is None else int(window_before)
@@ -730,6 +734,9 @@ class RaptorRouter:
             win_start = dep - before
             win_end = dep + after
             seed = dep
+        else:
+            win_start, win_end = CONFIG.window_bounds(departure_time_seconds)
+            seed = win_start
 
         departures = self._collect_departures(source_seeds, win_start, win_end)
         if not departures:

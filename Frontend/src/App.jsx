@@ -40,6 +40,15 @@ const newSessionToken = () => {
     return 'sess-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
 };
 
+const normalizeDeparture = (value) => {
+    if (!value) return '';
+    const parts = String(value).trim().split(':');
+    const h = parseInt(parts[0], 10);
+    const m = parseInt(parts[1] || '0', 10);
+    if (Number.isNaN(h) || Number.isNaN(m)) return String(value).trim();
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+};
+
 function App() {
   // ----- High-level endpoint state ---------------------------------------- //
   const [source, setSource] = useState(EMPTY_ENDPOINT);
@@ -54,7 +63,10 @@ function App() {
   const [error, setError] = useState(null);
   const [searchWindow, setSearchWindow] = useState('--:-- - --:--');
   const [windowAnchor, setWindowAnchor] = useState('--:--');
-  const [searchDepartureFixed, setSearchDepartureFixed] = useState(false);
+  const [leaveNow, setLeaveNow] = useState(false);
+  const [departureInput, setDepartureInput] = useState('17:00');
+  const [activeDeparture, setActiveDeparture] = useState('17:00');
+  const departureInitializedRef = useRef(false);
   const [serviceDate, setServiceDate] = useState('----/--/--');
   const [placesEnabled, setPlacesEnabled] = useState(false);
 
@@ -290,10 +302,24 @@ function App() {
   const fetchStatusLogic = useCallback(async () => {
       try {
           const res = await axios.get(`${API_BASE}/status`);
-          if (res.data?.search_window) setSearchWindow(res.data.search_window);
-          if (res.data?.window_anchor) setWindowAnchor(res.data.window_anchor);
+          const isLeaveNow = Boolean(res.data?.leave_now);
+          setLeaveNow(isLeaveNow);
+
+          if (isLeaveNow) {
+              if (res.data?.search_window) setSearchWindow(res.data.search_window);
+              if (res.data?.window_anchor) setWindowAnchor(res.data.window_anchor);
+          } else if (!departureInitializedRef.current) {
+              const dep = normalizeDeparture(
+                  res.data?.default_departure || res.data?.search_departure || '17:00',
+              );
+              setDepartureInput(dep);
+              setActiveDeparture(dep);
+              if (res.data?.search_window) setSearchWindow(res.data.search_window);
+              if (res.data?.window_anchor) setWindowAnchor(res.data.window_anchor);
+              departureInitializedRef.current = true;
+          }
+
           if (res.data?.california_date) setServiceDate(res.data.california_date);
-          setSearchDepartureFixed(Boolean(res.data?.search_departure_fixed));
           setPlacesEnabled(Boolean(res.data?.places_enabled));
           if (res.data?.data_loaded && map.current?.getSource('all-stops')) {
               loadStopsOnMap(map.current);
@@ -302,6 +328,30 @@ function App() {
           console.error("Status fetch failed", e);
       }
   }, []);
+
+  const departureDirty = useMemo(
+      () => normalizeDeparture(departureInput) !== normalizeDeparture(activeDeparture),
+      [departureInput, activeDeparture],
+  );
+
+  const handleUpdateDeparture = async () => {
+      const normalized = normalizeDeparture(departureInput);
+      if (!normalized || normalized === normalizeDeparture(activeDeparture)) return;
+
+      try {
+          const res = await axios.get(`${API_BASE}/window-for-departure`, {
+              params: { departure: normalized },
+          });
+          setDepartureInput(normalized);
+          setActiveDeparture(normalized);
+          if (res.data?.search_window) setSearchWindow(res.data.search_window);
+          if (res.data?.window_anchor) setWindowAnchor(res.data.window_anchor);
+          setError(null);
+      } catch (e) {
+          console.error('Failed to update departure window', e);
+          setError(e.response?.data?.error || 'Invalid departure time. Use HH:MM.');
+      }
+  };
 
   // ----- Carpool helpers (unchanged) ------------------------------------- //
   const clearCarpoolMapDisplay = () => {
@@ -455,10 +505,14 @@ function App() {
           setError('Please fill in both source and target.');
           return;
       }
-      const response = await axios.post(`${API_BASE}/route-by-coords`, {
+      const payload = {
           source: srcPayload,
           target: tgtPayload,
-      });
+      };
+      if (!leaveNow && activeDeparture) {
+          payload.earliest_dep = `${normalizeDeparture(activeDeparture)}:00`;
+      }
+      const response = await axios.post(`${API_BASE}/route-by-coords`, payload);
       const data = response.data?.journeys || [];
       if (data.length === 0) {
           setError("No optimal routes found. Try widening the time window or moving the pin.");
@@ -698,10 +752,38 @@ function App() {
                     <span className="time-label">Search Window:</span>
                     <span className="time-value">{searchWindow}</span>
                 </div>
-                <div className="time-row small">
-                    <span className="time-label">{searchDepartureFixed ? 'Fixed departure (PT):' : 'Window anchor (PT):'}</span>
-                    <span className="time-value">{windowAnchor}</span>
-                </div>
+                {!leaveNow ? (
+                    <div className="time-row departure-row">
+                        <span className="time-label">Fixed departure (PT):</span>
+                        <div className="departure-controls">
+                            <input
+                                type="time"
+                                className="departure-input"
+                                value={departureInput}
+                                onChange={(e) => setDepartureInput(e.target.value)}
+                            />
+                            <button
+                                type="button"
+                                className="update-departure-button"
+                                onClick={handleUpdateDeparture}
+                                disabled={!departureDirty}
+                            >
+                                Update Time
+                            </button>
+                        </div>
+                    </div>
+                ) : (
+                    <div className="time-row small">
+                        <span className="time-label">Window anchor (PT):</span>
+                        <span className="time-value">{windowAnchor}</span>
+                    </div>
+                )}
+                {!leaveNow && (
+                    <div className="time-row small">
+                        <span className="time-label">Window anchor (PT):</span>
+                        <span className="time-value">{windowAnchor}</span>
+                    </div>
+                )}
                 <div className="time-row small">
                     <span className="time-label">GTFS service date:</span>
                     <span className="time-value">{serviceDate}</span>
