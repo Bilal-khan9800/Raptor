@@ -39,14 +39,15 @@ INF = float("inf")
 # Data model (slotted for memory efficiency)
 # --------------------------------------------------------------------------- #
 class TransitStop:
-    __slots__ = ("stop_id", "name", "lat", "lon", "agency_id", "footpaths", "idx")
+    __slots__ = ("stop_id", "name", "lat", "lon", "agency_id", "system_node_id", "footpaths", "idx")
 
-    def __init__(self, stop_id, name, lat, lon, agency_id):
+    def __init__(self, stop_id, name, lat, lon, agency_id, system_node_id=None):
         self.stop_id = stop_id
         self.name = name
         self.lat = lat
         self.lon = lon
         self.agency_id = agency_id
+        self.system_node_id = system_node_id
         # Sorted by walk_seconds (ascending) so Early Pruning can break out fast.
         self.footpaths: List[Tuple[str, int]] = []  # (to_stop_id, walk_seconds)
         self.idx: int = -1  # dense integer id, assigned in RaptorRouter.__init__
@@ -374,6 +375,34 @@ def build_spatial_grid(stops_dict, cell_size_deg: float):
     for stop in stops_dict.values():
         grid[(int(stop.lat / cell_size_deg), int(stop.lon / cell_size_deg))].append(stop)
     return grid, cell_size_deg
+
+
+def _compute_footpaths_from_system_nodes(
+    stops_dict: Dict[str, TransitStop],
+    system_members: Dict[str, List[str]],
+) -> None:
+    """
+    Build footpaths between every pair of agency stops that share a system node
+    (AZ3 / migration-doc behaviour — replaces distance-grid footpaths).
+    """
+    walk_speed = CONFIG.WALK_SPEED_MPS
+    for _sid, member_ids in system_members.items():
+        if len(member_ids) < 2:
+            continue
+        for i, id_a in enumerate(member_ids):
+            stop_a = stops_dict.get(id_a)
+            if not stop_a:
+                continue
+            for id_b in member_ids[i + 1:]:
+                stop_b = stops_dict.get(id_b)
+                if not stop_b:
+                    continue
+                dist_m = haversine_m(stop_a.lat, stop_a.lon, stop_b.lat, stop_b.lon)
+                walk_time = max(1, int(dist_m / walk_speed))
+                stop_a.footpaths.append((id_b, walk_time))
+                stop_b.footpaths.append((id_a, walk_time))
+    for stop in stops_dict.values():
+        stop.footpaths.sort(key=lambda x: x[1])
 
 
 def _compute_footpaths(stops_dict):

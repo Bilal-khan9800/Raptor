@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from config import CONFIG, CALIF_TZ, GTFS_DATA_DIR
 from raptor_engine import load_all_data, RaptorRouter
+from db_loader import load_all_data_from_db
 from carpool import CarpoolService
 from osrm_client import close_all as close_osrm
 from address_search import EndPoint, build_seeds, compute_walking_legs_batch
@@ -36,6 +37,8 @@ router_instance: RaptorRouter | None = None
 carpool_service: CarpoolService | None = None
 stops_cache: dict = {}
 shapes_cache: dict = {}
+system_nodes_cache: list = []
+system_links_cache: list = []
 data_loaded = False
 
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
@@ -43,15 +46,32 @@ sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
 
 async def _load_data_task():
     """Load GTFS once at startup (off the event loop thread)."""
-    global router_instance, carpool_service, stops_cache, shapes_cache, data_loaded
+    global router_instance, carpool_service, stops_cache, shapes_cache
+    global system_nodes_cache, system_links_cache, data_loaded
     try:
-        print(f"--- LOADING GTFS from {GTFS_DATA_DIR} ---")
-        stops, routes, trips, shapes = await asyncio.to_thread(load_all_data, str(GTFS_DATA_DIR))
+        if CONFIG.use_postgresql():
+            print("--- LOADING GTFS from PostgreSQL (first startup can take several minutes) ---")
+            (
+                stops,
+                routes,
+                trips,
+                shapes,
+                system_nodes_cache,
+                system_links_cache,
+            ) = await asyncio.to_thread(load_all_data_from_db)
+        else:
+            print(f"--- LOADING GTFS from {GTFS_DATA_DIR} ---")
+            stops, routes, trips, shapes = await asyncio.to_thread(load_all_data, str(GTFS_DATA_DIR))
+            system_nodes_cache = []
+            system_links_cache = []
         router_instance = await asyncio.to_thread(RaptorRouter, stops, routes, trips, shapes)
         stops_cache = stops
         shapes_cache = shapes
         data_loaded = True
-        print(f"LOAD COMPLETE. Stops: {len(stops)}")
+        print(
+            f"LOAD COMPLETE. Stops: {len(stops)}, "
+            f"System nodes: {len(system_nodes_cache)}"
+        )
 
         if CONFIG.CARPOOL_ENABLED:
             carpool_service = CarpoolService(router_instance)
@@ -437,10 +457,65 @@ async def get_all_stops():
         {
             "type": "Feature",
             "geometry": {"type": "Point", "coordinates": [stop.lon, stop.lat]},
-            "properties": {"id": sid, "name": stop.name, "agency": stop.agency_id},
+            "properties": {
+                "id": sid,
+                "name": stop.name,
+                "agency": stop.agency_id,
+                "system_node_id": getattr(stop, "system_node_id", None),
+            },
         }
         for sid, stop in stops_cache.items()
     ]
+    return {"type": "FeatureCollection", "features": features}
+
+
+@app.get("/api/system-nodes-geojson")
+async def get_system_nodes_geojson():
+    if not system_nodes_cache:
+        return {"type": "FeatureCollection", "features": []}
+    features = [
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [sn["lon"], sn["lat"]],
+            },
+            "properties": {
+                "system_node_id": sn["system_node_id"],
+                "member_count": sn["member_count"],
+                "agencies": ",".join(sn.get("agencies") or []),
+            },
+        }
+        for sn in system_nodes_cache
+    ]
+    return {"type": "FeatureCollection", "features": features}
+
+
+@app.get("/api/system-node-links-geojson")
+async def get_system_node_links_geojson(system_node_id: str | None = None):
+    """LineStrings from each system node to its member agency stops (for map hover)."""
+    links = system_links_cache
+    if system_node_id:
+        links = [lk for lk in links if lk["system_node_id"] == system_node_id]
+    sn_coords = {sn["system_node_id"]: (sn["lon"], sn["lat"]) for sn in system_nodes_cache}
+    features = []
+    for lk in links:
+        slon, slat = sn_coords.get(lk["system_node_id"], (lk["lon"], lk["lat"]))
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[slon, slat], [lk["lon"], lk["lat"]]],
+                },
+                "properties": {
+                    "system_node_id": lk["system_node_id"],
+                    "agency_node_id": lk["agency_node_id"],
+                    "agency": lk["agency"],
+                    "name": lk["name"],
+                },
+            }
+        )
     return {"type": "FeatureCollection", "features": features}
 
 

@@ -14,14 +14,70 @@ mapboxgl.accessToken = MAPBOX_TOKEN;
 const API_HOST = (import.meta.env.VITE_RAPTOR_API_URL || 'http://127.0.0.1:5004').replace(/\/$/, '');
 const API_BASE = `${API_HOST}/api`;
 
-const loadStopsOnMap = async (mapInstance) => {
-    if (!mapInstance?.getSource('all-stops')) return;
+const loadMapNodesOnMap = async (mapInstance) => {
+    if (!mapInstance?.getSource('map-nodes')) return;
     try {
-        const res = await axios.get(`${API_BASE}/all-stops-geojson`);
-        mapInstance.getSource('all-stops').setData(res.data);
+        const [stopsRes, nodesRes, linksRes] = await Promise.all([
+            axios.get(`${API_BASE}/all-stops-geojson`),
+            axios.get(`${API_BASE}/system-nodes-geojson`),
+            axios.get(`${API_BASE}/system-node-links-geojson`),
+        ]);
+
+        const agencyFeatures = (stopsRes.data?.features || []).map((feature) => ({
+            ...feature,
+            properties: {
+                ...feature.properties,
+                nodeType: 'AGENCY_STOP',
+            },
+        }));
+
+        const systemFeatures = (nodesRes.data?.features || []).map((feature) => ({
+            ...feature,
+            properties: {
+                ...feature.properties,
+                nodeType: 'SYSTEM_NODE',
+            },
+        }));
+
+        mapInstance.getSource('map-nodes').setData({
+            type: 'FeatureCollection',
+            features: [...agencyFeatures, ...systemFeatures],
+        });
+
+        if (mapInstance.getSource('system-node-links')) {
+            mapInstance.getSource('system-node-links').setData(linksRes.data);
+        }
     } catch (err) {
-        console.error('Failed to load stops on map', err);
+        console.error('Failed to load map nodes', err);
     }
+};
+
+const ORIGIN_COLOR = '#22c55e';
+const DESTINATION_COLOR = '#ef4444';
+
+/** Click a Mapbox cluster bubble to zoom in and expand it. */
+const bindClusterClick = (mapInstance, layerId, sourceId) => {
+    mapInstance.on('click', layerId, (e) => {
+        const feature = e.features?.[0];
+        if (!feature) return;
+        const clusterId = feature.properties?.cluster_id;
+        const source = mapInstance.getSource(sourceId);
+        if (clusterId == null || !source?.getClusterExpansionZoom) return;
+        source.getClusterExpansionZoom(clusterId, (err, zoom) => {
+            if (err) return;
+            mapInstance.easeTo({
+                center: feature.geometry.coordinates,
+                zoom: Math.min(zoom, 16),
+                duration: 500,
+            });
+        });
+    });
+    mapInstance.on('mouseenter', layerId, () => {
+        mapInstance.getCanvas().style.cursor = 'pointer';
+    });
+    mapInstance.on('mouseleave', layerId, () => {
+        mapInstance.getCanvas().style.cursor = '';
+    });
 };
 
 // ----- Constants ---------------------------------------------------------- //
@@ -48,6 +104,164 @@ const normalizeDeparture = (value) => {
     if (Number.isNaN(h) || Number.isNaN(m)) return String(value).trim();
     return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 };
+
+function LegendSwatch({ type }) {
+    if (type === 'dot-agency') {
+        return <span className="legend-swatch legend-swatch--dot" style={{ background: '#11b4da' }} />;
+    }
+    if (type === 'dot-system') {
+        return <span className="legend-swatch legend-swatch--dot" style={{ background: '#f5a623' }} />;
+    }
+    if (type === 'dot-origin') {
+        return <span className="legend-swatch legend-swatch--dot" style={{ background: ORIGIN_COLOR }} />;
+    }
+    if (type === 'dot-destination') {
+        return <span className="legend-swatch legend-swatch--dot" style={{ background: DESTINATION_COLOR }} />;
+    }
+    if (type === 'line-system-link') {
+        return (
+            <span className="legend-swatch legend-swatch--line">
+                <svg width="28" height="10" aria-hidden="true">
+                    <line x1="0" y1="5" x2="28" y2="5" stroke="#f5a623" strokeWidth="2" strokeDasharray="3 3" />
+                </svg>
+            </span>
+        );
+    }
+    if (type === 'line-walk') {
+        return (
+            <span className="legend-swatch legend-swatch--line">
+                <svg width="28" height="10" aria-hidden="true">
+                    <line x1="0" y1="5" x2="28" y2="5" stroke="#888888" strokeWidth="2.5" strokeDasharray="2 3" />
+                </svg>
+            </span>
+        );
+    }
+    if (type === 'line-transit') {
+        return (
+            <span className="legend-swatch legend-swatch--line">
+                <svg width="28" height="10" aria-hidden="true">
+                    <line x1="0" y1="5" x2="28" y2="5" stroke="#00f2fe" strokeWidth="3" />
+                </svg>
+            </span>
+        );
+    }
+    if (type === 'dot-cluster') {
+        return <span className="legend-swatch legend-swatch--cluster">12</span>;
+    }
+    return null;
+}
+
+function MapLegend() {
+    const [collapsed, setCollapsed] = useState(false);
+
+    const items = [
+        { swatch: 'dot-cluster', title: 'Zoomed-out clusters', desc: 'Combined count of agency + system nodes in an area' },
+        { swatch: 'dot-agency', title: 'Agency stops', desc: 'Individual GTFS stops (blue when zoomed in)' },
+        { swatch: 'dot-system', title: 'System nodes', desc: 'Merged stops across agencies (orange when zoomed in)' },
+        { swatch: 'line-system-link', title: 'System node links', desc: 'Orange dotted lines to member agency stops on hover' },
+        { swatch: 'dot-origin', title: 'Origin', desc: 'Green dot — selected start or route origin' },
+        { swatch: 'dot-destination', title: 'Destination', desc: 'Red dot — selected end or route destination' },
+        { swatch: 'line-walk', title: 'Walk', desc: 'Grey dotted line — walking between stops' },
+        { swatch: 'line-transit', title: 'Transit', desc: 'Cyan solid line — bus / rail leg on a route' },
+    ];
+
+    return (
+        <div className={`map-panel map-legend ${collapsed ? 'is-collapsed' : ''}`}>
+            <button
+                type="button"
+                className="map-panel-header"
+                onClick={() => setCollapsed((c) => !c)}
+                aria-expanded={!collapsed}
+            >
+                <span className="map-panel-title">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <circle cx="12" cy="12" r="10" />
+                        <path d="M12 16v-4M12 8h.01" />
+                    </svg>
+                    Map legend
+                </span>
+                <span className="map-panel-chevron">{collapsed ? '▼' : '▲'}</span>
+            </button>
+            {!collapsed && (
+                <ul className="map-legend-list">
+                    {items.map((item) => (
+                        <li key={item.title} className="map-legend-item">
+                            <LegendSwatch type={item.swatch} />
+                            <div className="map-legend-text">
+                                <strong>{item.title}</strong>
+                                <span>{item.desc}</span>
+                            </div>
+                        </li>
+                    ))}
+                </ul>
+            )}
+        </div>
+    );
+}
+
+function MapInstructions() {
+    const [collapsed, setCollapsed] = useState(false);
+
+    const steps = [
+        {
+            n: 1,
+            title: 'Choose Stop mode',
+            desc: 'In the sidebar, set both Source Location and Target Location to Stop (not Address) for a node-based search.',
+        },
+        {
+            n: 2,
+            title: 'Select a text box',
+            desc: 'Click the Source Location or Target Location field. The box gets a blue outline — that is the field your next map click will fill.',
+        },
+        {
+            n: 3,
+            title: 'Pick a stop on the map',
+            desc: 'Zoom in until blue agency stops appear, then click a stop. It is saved to the highlighted field and shown as a green (origin) or red (destination) dot.',
+        },
+        {
+            n: 4,
+            title: 'Set the other endpoint',
+            desc: 'Click the other text box so its outline turns blue, then click another stop on the map.',
+        },
+        {
+            n: 5,
+            title: 'Find a route',
+            desc: 'Press Find Route in the sidebar. The path appears on the map; transfer stops are white dots.',
+        },
+    ];
+
+    return (
+        <div className={`map-panel map-instructions ${collapsed ? 'is-collapsed' : ''}`}>
+            <button
+                type="button"
+                className="map-panel-header"
+                onClick={() => setCollapsed((c) => !c)}
+                aria-expanded={!collapsed}
+            >
+                <span className="map-panel-title">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <path d="M4 6h16M4 12h10M4 18h14" />
+                    </svg>
+                    How to use
+                </span>
+                <span className="map-panel-chevron">{collapsed ? '▼' : '▲'}</span>
+            </button>
+            {!collapsed && (
+                <ol className="map-instructions-list">
+                    {steps.map((step) => (
+                        <li key={step.n} className="map-instructions-step">
+                            <span className="map-instructions-num">{step.n}</span>
+                            <div className="map-legend-text">
+                                <strong>{step.title}</strong>
+                                <span>{step.desc}</span>
+                            </div>
+                        </li>
+                    ))}
+                </ol>
+            )}
+        </div>
+    );
+}
 
 function App() {
   // ----- High-level endpoint state ---------------------------------------- //
@@ -91,6 +305,7 @@ function App() {
   const map = useRef(null);
   const markersRef = useRef([]);           // journey transfer markers
   const addressPinsRef = useRef({ source: null, target: null });  // address pin markers
+  const endpointNodeMarkersRef = useRef({ source: null, target: null });
 
   // ----- Initialize Mapbox Map ------------------------------------------- //
   useEffect(() => {
@@ -104,7 +319,8 @@ function App() {
     });
 
     map.current.on('load', () => {
-        map.current.addSource('all-stops', {
+        // ----- Agency + system nodes (single clustered source, AZ3-style) //
+        map.current.addSource('map-nodes', {
             type: 'geojson',
             data: { type: 'FeatureCollection', features: [] },
             cluster: true,
@@ -112,16 +328,37 @@ function App() {
             clusterRadius: 50,
         });
 
+        map.current.addSource('system-node-links', {
+            type: 'geojson',
+            data: { type: 'FeatureCollection', features: [] },
+        });
+
+        map.current.addLayer({
+            id: 'system-node-links-layer',
+            type: 'line',
+            source: 'system-node-links',
+            layout: { 'line-join': 'round', 'line-cap': 'round' },
+            paint: {
+                'line-color': '#f5a623',
+                'line-width': 2,
+                'line-opacity': 0,
+                'line-dasharray': [1, 2],
+            },
+        });
+
         map.current.addLayer({
             id: 'clusters',
             type: 'circle',
-            source: 'all-stops',
+            source: 'map-nodes',
             filter: ['has', 'point_count'],
             paint: {
-                'circle-color': ['step', ['get', 'point_count'], '#51bbd6', 10, '#f1f075', 50, '#f28cb1'],
-                'circle-radius': ['step', ['get', 'point_count'], 15, 10, 20, 50, 25],
-                'circle-opacity': 0.6,
-                'circle-stroke-width': 1,
+                'circle-color': '#51bbd6',
+                'circle-radius': [
+                    'step', ['get', 'point_count'],
+                    15, 100, 20, 750, 25,
+                ],
+                'circle-opacity': 0.85,
+                'circle-stroke-width': 2,
                 'circle-stroke-color': '#fff',
             },
         });
@@ -129,7 +366,7 @@ function App() {
         map.current.addLayer({
             id: 'cluster-count',
             type: 'symbol',
-            source: 'all-stops',
+            source: 'map-nodes',
             filter: ['has', 'point_count'],
             layout: {
                 'text-field': '{point_count_abbreviated}',
@@ -139,24 +376,84 @@ function App() {
             paint: { 'text-color': '#000' },
         });
 
+        bindClusterClick(map.current, 'clusters', 'map-nodes');
+
         map.current.addLayer({
-            id: 'unclustered-point',
+            id: 'agency-stop-points',
             type: 'circle',
-            source: 'all-stops',
-            filter: ['!', ['has', 'point_count']],
+            source: 'map-nodes',
+            filter: [
+                'all',
+                ['!', ['has', 'point_count']],
+                ['==', ['get', 'nodeType'], 'AGENCY_STOP'],
+            ],
             paint: {
                 'circle-color': '#11b4da',
-                'circle-radius': 6,
+                'circle-radius': [
+                    'interpolate', ['linear'], ['zoom'],
+                    12, 4,
+                    14, 6,
+                    16, 8,
+                ],
                 'circle-stroke-width': 2,
                 'circle-stroke-color': '#fff',
             },
         });
 
-        map.current.on('mouseenter', 'unclustered-point', () => {
+        map.current.on('mouseenter', 'agency-stop-points', () => {
             map.current.getCanvas().style.cursor = 'pointer';
         });
-        map.current.on('mouseleave', 'unclustered-point', () => {
+        map.current.on('mouseleave', 'agency-stop-points', () => {
             map.current.getCanvas().style.cursor = '';
+        });
+
+        map.current.addLayer({
+            id: 'system-nodes-layer',
+            type: 'circle',
+            source: 'map-nodes',
+            filter: [
+                'all',
+                ['!', ['has', 'point_count']],
+                ['==', ['get', 'nodeType'], 'SYSTEM_NODE'],
+            ],
+            paint: {
+                'circle-color': '#f5a623',
+                'circle-radius': [
+                    'interpolate', ['linear'], ['zoom'],
+                    12, 6,
+                    14, 9,
+                    16, 12,
+                ],
+                'circle-stroke-width': 2,
+                'circle-stroke-color': '#ffffff',
+                'circle-opacity': 0.92,
+            },
+        });
+
+        const showSystemNodeLinks = (systemNodeId) => {
+            if (!systemNodeId) return;
+            map.current.setPaintProperty('system-node-links-layer', 'line-opacity', 0.85);
+            map.current.setFilter('system-node-links-layer', [
+                '==', ['get', 'system_node_id'], systemNodeId,
+            ]);
+        };
+
+        const hideSystemNodeLinks = () => {
+            map.current.setPaintProperty('system-node-links-layer', 'line-opacity', 0);
+            map.current.setFilter('system-node-links-layer', ['==', ['get', 'system_node_id'], '']);
+        };
+
+        map.current.on('mouseenter', 'system-nodes-layer', (e) => {
+            map.current.getCanvas().style.cursor = 'pointer';
+            const feature = e.features?.[0];
+            if (feature?.properties?.system_node_id) {
+                showSystemNodeLinks(feature.properties.system_node_id);
+            }
+        });
+
+        map.current.on('mouseleave', 'system-nodes-layer', () => {
+            map.current.getCanvas().style.cursor = '';
+            hideSystemNodeLinks();
         });
 
         // ----- Route layers (transit + footpath) -------------------------- //
@@ -223,10 +520,10 @@ function App() {
             layout: { 'line-join': 'round', 'line-cap': 'round' },
         });
 
-        loadStopsOnMap(map.current);
+        loadMapNodesOnMap(map.current);
 
         // ----- Node click (only honoured for endpoints in 'node' mode) --- //
-        map.current.on('click', 'unclustered-point', (e) => {
+        map.current.on('click', 'agency-stop-points', (e) => {
             const feature = e.features[0];
             const { id, name, agency } = feature.properties;
             const displayName = `${name} (${agency})`;
@@ -237,33 +534,33 @@ function App() {
 
             const { source: sCur, target: tCur, focusedEndpoint: focus } = stateRef.current;
 
-            // Decide which endpoint receives the click.
-            let receiver = focus;
             if (sCur.mode !== 'node' && tCur.mode !== 'node') return;
+
+            // Last-clicked origin/destination field receives the stop.
+            let receiver = focus || 'source';
             if (sCur.mode !== 'node') receiver = 'target';
             else if (tCur.mode !== 'node') receiver = 'source';
-            else {
-                // Both in node mode — fill empty first, otherwise overwrite focused.
-                if (!sCur.stopId) receiver = 'source';
-                else if (!tCur.stopId) receiver = 'target';
-                else receiver = focus || 'target';
-            }
 
             const patch = { stopId: id, stopName: displayName, coords };
             if (receiver === 'source') setSource(prev => ({ ...prev, ...patch }));
             else setTarget(prev => ({ ...prev, ...patch }));
+
+            setJourneys(null);
+            setSelectedJourneyIndex(null);
         });
 
         // ----- Map click for address mode: pin the focused address endpoint --- //
         map.current.on('click', (e) => {
-            const features = map.current.queryRenderedFeatures(e.point, { layers: ['unclustered-point'] });
+            const features = map.current.queryRenderedFeatures(e.point, {
+                layers: ['agency-stop-points', 'system-nodes-layer'],
+            });
             if (features.length > 0) return; // stop click handled above
 
             const { source: sCur, target: tCur, focusedEndpoint: focus } = stateRef.current;
             const lat = e.lngLat.lat;
             const lon = e.lngLat.lng;
 
-            let receiver = focus;
+            let receiver = focus || 'source';
             if (sCur.mode !== 'address' && tCur.mode !== 'address') return;
             if (sCur.mode !== 'address') receiver = 'target';
             else if (tCur.mode !== 'address') receiver = 'source';
@@ -275,6 +572,8 @@ function App() {
             };
             const setter = receiver === 'source' ? setSource : setTarget;
             setter(prev => ({ ...prev, ...patch }));
+            setJourneys(null);
+            setSelectedJourneyIndex(null);
 
             // Best-effort reverse geocode for a readable label.
             axios.post(`${API_BASE}/places/reverse`, { lat, lon })
@@ -321,8 +620,8 @@ function App() {
 
           if (res.data?.california_date) setServiceDate(res.data.california_date);
           setPlacesEnabled(Boolean(res.data?.places_enabled));
-          if (res.data?.data_loaded && map.current?.getSource('all-stops')) {
-              loadStopsOnMap(map.current);
+          if (res.data?.data_loaded && map.current?.getSource('map-nodes')) {
+              loadMapNodesOnMap(map.current);
           }
       } catch (e) {
           console.error("Status fetch failed", e);
@@ -388,6 +687,8 @@ function App() {
       markersRef.current = [];
       removeAddressPin('source');
       removeAddressPin('target');
+      removeEndpointNodeMarker('source');
+      removeEndpointNodeMarker('target');
       setSelectedRideId(null);
       clearCarpoolMapDisplay();
   };
@@ -402,21 +703,43 @@ function App() {
   const placeAddressPin = (which, lat, lon, label) => {
       if (!map.current) return;
       removeAddressPin(which);
+      const fill = which === 'source' ? ORIGIN_COLOR : DESTINATION_COLOR;
       const el = document.createElement('div');
       el.className = `address-pin ${which}`;
       el.innerHTML = `
         <svg width="32" height="40" viewBox="0 0 32 40" fill="none" xmlns="http://www.w3.org/2000/svg">
           <path d="M16 0C7.16 0 0 7.16 0 16C0 28 16 40 16 40C16 40 32 28 32 16C32 7.16 24.84 0 16 0Z"
-                fill="${which === 'source' ? '#4facfe' : '#00f2fe'}"
-                stroke="#000" stroke-width="1.5"/>
+                fill="${fill}"
+                stroke="#fff" stroke-width="1.5"/>
           <circle cx="16" cy="16" r="5" fill="#fff"/>
         </svg>
       `;
       const marker = new mapboxgl.Marker({ element: el, anchor: 'bottom' })
           .setLngLat([lon, lat])
-          .setPopup(new mapboxgl.Popup({ offset: 25 }).setHTML(`<b>${which === 'source' ? 'From' : 'To'}</b><br/>${label || ''}`))
+          .setPopup(new mapboxgl.Popup({ offset: 25 }).setHTML(`<b>${which === 'source' ? 'Origin' : 'Destination'}</b><br/>${label || ''}`))
           .addTo(map.current);
       addressPinsRef.current[which] = marker;
+  };
+
+  const removeEndpointNodeMarker = (which) => {
+      const cur = endpointNodeMarkersRef.current[which];
+      if (cur) cur.remove();
+      endpointNodeMarkersRef.current[which] = null;
+  };
+
+  const placeEndpointNodeMarker = (which, lat, lon, label) => {
+      if (!map.current) return;
+      removeEndpointNodeMarker(which);
+      const el = document.createElement('div');
+      el.className = `endpoint-node-marker ${which}`;
+      const marker = new mapboxgl.Marker({ element: el, anchor: 'center' })
+          .setLngLat([lon, lat])
+          .setPopup(new mapboxgl.Popup({ offset: 14 }).setHTML(
+              `<b>${which === 'source' ? 'Origin' : 'Destination'}</b><br/>${label || ''}`,
+          ))
+          .addTo(map.current);
+      marker.getElement().style.zIndex = which === 'source' ? '12' : '11';
+      endpointNodeMarkersRef.current[which] = marker;
   };
 
   // Re-place pins whenever address coords change.
@@ -562,6 +885,39 @@ function App() {
     return null;
   }, [journeys, selectedJourneyIndex]);
 
+  // Green / red dots for selected origin / destination (always, including after route search).
+  useEffect(() => {
+      if (source.mode === 'node' && source.coords && source.stopId) {
+          placeEndpointNodeMarker('source', source.coords.lat, source.coords.lon, source.stopName);
+      } else {
+          removeEndpointNodeMarker('source');
+      }
+  }, [source.mode, source.coords, source.stopId, source.stopName]);
+
+  useEffect(() => {
+      if (target.mode === 'node' && target.coords && target.stopId) {
+          placeEndpointNodeMarker('target', target.coords.lat, target.coords.lon, target.stopName);
+      } else {
+          removeEndpointNodeMarker('target');
+      }
+  }, [target.mode, target.coords, target.stopId, target.stopName]);
+
+  // Hide blue agency dots where green/red endpoint markers are shown.
+  useEffect(() => {
+      if (!map.current?.getLayer('agency-stop-points')) return;
+      const parts = [
+          ['!', ['has', 'point_count']],
+          ['==', ['get', 'nodeType'], 'AGENCY_STOP'],
+      ];
+      if (source.mode === 'node' && source.stopId) {
+          parts.push(['!=', ['get', 'id'], source.stopId]);
+      }
+      if (target.mode === 'node' && target.stopId) {
+          parts.push(['!=', ['get', 'id'], target.stopId]);
+      }
+      map.current.setFilter('agency-stop-points', ['all', ...parts]);
+  }, [source.mode, source.stopId, target.mode, target.stopId]);
+
   const routeGeoJSON = useMemo(() => {
     if (!selectedJourney) return null;
     const features = selectedJourney.map((step) => {
@@ -601,24 +957,21 @@ function App() {
           const isLast = idx === selectedJourney.length - 1;
           // skip the virtual address endpoints — they have their own pins.
           if (!step.IsAddressLeg || !step.FromAddress) {
-              if (!seen.has(step.FromStopId) && step.FromStopId !== '__ADDRESS__') {
+              if (!seen.has(step.FromStopId) && step.FromStopId !== '__ADDRESS__' && !isFirst) {
                   stopsInJourney.push({
                       id: step.FromStopId, name: step.FromStop, coords: step.FromStopCoords,
-                      type: isFirst ? 'source' : 'transfer',
+                      type: 'transfer',
                   });
                   seen.add(step.FromStopId);
               }
           }
           if (!step.IsAddressLeg || !step.ToAddress) {
-              if (!seen.has(step.ToStopId) && step.ToStopId !== '__ADDRESS__') {
+              if (!seen.has(step.ToStopId) && step.ToStopId !== '__ADDRESS__' && !isLast) {
                   stopsInJourney.push({
                       id: step.ToStopId, name: step.ToStop, coords: step.ToStopCoords,
-                      type: isLast ? 'target' : 'transfer',
+                      type: 'transfer',
                   });
                   seen.add(step.ToStopId);
-              } else if (isLast) {
-                  const s = stopsInJourney.find(x => x.id === step.ToStopId);
-                  if (s) s.type = 'target';
               }
           }
       });
@@ -626,7 +979,7 @@ function App() {
       stopsInJourney.forEach(m => {
           if (!m.coords) return;
           const el = document.createElement('div');
-          el.className = `marker ${m.type}`;
+          el.className = 'marker transfer';
           el.style.width = '14px';
           el.style.height = '14px';
           const marker = new mapboxgl.Marker({ element: el })
@@ -732,7 +1085,9 @@ function App() {
           socket.on('connect', () => console.log('Connected to socket server'));
           socket.on('sync_complete', (data) => {
               console.log('Sync Complete Event Received:', data);
-              if (map.current) loadStopsOnMap(map.current);
+              if (map.current) {
+                  loadMapNodesOnMap(map.current);
+              }
           });
           return () => { socket.disconnect(); };
       });
@@ -914,6 +1269,10 @@ function App() {
 
       <div className="map-container">
           <div ref={mapContainer} style={{ width: '100%', height: '100%' }} />
+          <div className="map-overlay-stack">
+              <MapLegend />
+              <MapInstructions />
+          </div>
       </div>
     </div>
   );
@@ -926,11 +1285,18 @@ function EndpointPicker({ kind, label, endpoint, setEndpoint, focused, setFocuse
     const isAddress = endpoint.mode === 'address';
     const isNode = endpoint.mode === 'node';
 
+    const handleActivate = () => {
+        if (isNode) setFocused();
+    };
+
     return (
-        <div className="form-group endpoint-picker">
+        <div
+            className={`form-group endpoint-picker ${isNode ? 'endpoint-picker--node' : ''}`}
+            onClick={handleActivate}
+        >
             <div className="endpoint-header">
-                <label>{label}</label>
-                <div className="mode-toggle" role="tablist">
+                <label className={isNode ? 'endpoint-label--clickable' : ''}>{label}</label>
+                <div className="mode-toggle" role="tablist" onClick={(e) => e.stopPropagation()}>
                     <button type="button"
                         className={`mode-btn ${isNode ? 'active' : ''}`}
                         onClick={() => setMode('node')}
@@ -946,19 +1312,23 @@ function EndpointPicker({ kind, label, endpoint, setEndpoint, focused, setFocuse
                 </div>
             </div>
             {isNode ? (
-                <div className={`stop-input-wrap ${focused ? 'focused' : ''}`} onClick={setFocused}>
+                <div className={`stop-input-wrap ${focused ? 'focused' : ''}`}>
                     <input
                         type="text"
                         value={endpoint.stopName}
-                        placeholder={focused ? 'Click a stop on the map…' : 'Tap to focus, then click a stop'}
+                        placeholder={focused ? 'Click a stop on the map…' : 'Click here, then pick a stop on the map'}
                         readOnly
                         className="readonly-input"
                     />
                 </div>
             ) : (
-                <AddressInput endpoint={endpoint} setEndpoint={setEndpoint}
-                              onGeolocate={onGeolocate} placesEnabled={placesEnabled}
-                              onCoordsResolved={onCoordsResolved}/>
+                <div onClick={(e) => e.stopPropagation()}>
+                    <AddressInput endpoint={endpoint} setEndpoint={setEndpoint}
+                                  onGeolocate={onGeolocate} placesEnabled={placesEnabled}
+                                  onCoordsResolved={onCoordsResolved}
+                                  onFocus={setFocused}
+                                  focused={focused}/>
+                </div>
             )}
         </div>
     );
@@ -967,7 +1337,7 @@ function EndpointPicker({ kind, label, endpoint, setEndpoint, focused, setFocuse
 // ============================================================================
 // AddressInput — debounced Google Places autocomplete with geolocate button.
 // ============================================================================
-function AddressInput({ endpoint, setEndpoint, onGeolocate, placesEnabled, onCoordsResolved }) {
+function AddressInput({ endpoint, setEndpoint, onGeolocate, placesEnabled, onCoordsResolved, onFocus, focused }) {
     const [text, setText] = useState(endpoint.address || '');
     const [suggestions, setSuggestions] = useState([]);
     const [showDropdown, setShowDropdown] = useState(false);
@@ -1126,7 +1496,7 @@ function AddressInput({ endpoint, setEndpoint, onGeolocate, placesEnabled, onCoo
     return (
         <div className={`address-input-wrap ${showDropdown ? 'dropdown-open' : ''}`} ref={containerRef}>
             <div className="address-row">
-                <div className="address-input-shell">
+                <div className={`address-input-shell ${focused ? 'focused' : ''}`}>
                     <svg className="address-icon" width="16" height="16" viewBox="0 0 24 24"
                          fill="none" stroke="currentColor" strokeWidth="2"
                          strokeLinecap="round" strokeLinejoin="round">
@@ -1140,6 +1510,7 @@ function AddressInput({ endpoint, setEndpoint, onGeolocate, placesEnabled, onCoo
                         placeholder={placesEnabled ? 'Type address — pick a suggestion or press Enter' : 'Configure GOOGLE_MAPS_API_KEY on backend'}
                         onChange={onChange}
                         onFocus={() => {
+                            onFocus?.();
                             if (suggestions.length > 0) setShowDropdown(true);
                             else if (text.trim().length >= 3) runAutocomplete(text);
                         }}

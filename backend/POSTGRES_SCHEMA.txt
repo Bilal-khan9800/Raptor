@@ -1,0 +1,115 @@
+RAPTOR PostgreSQL schema — GTFS storage and in-memory load
+==========================================================
+
+Source: 511.org GTFS zip per operator (CE, BA, AC, …). Imported by DbSync.py.
+Read at server startup by db_loader.py when RAPTOR_DATA_SOURCE=postgresql.
+
+Pipeline
+--------
+  511.org zip  →  DbSync.py (parse, diff, upsert)  →  PostgreSQL tables
+                                                      →  rebuild system_nodes (end of sync)
+  PostgreSQL   →  db_loader.py  →  TransitStop / TransitTrip / TransitRoute (memory)
+                               →  RaptorRouter (routing)
+
+Stop identity in RAPTOR memory: agency_nodes.id (integer as string), NOT GTFS stop_id.
+
+
+TABLES
+------
+
+agency_accounts
+  One row per 511.org operator (e.g. CE, BA, SC).
+  GTFS source: agency.txt (agency_id, agency_name, agency_phone).
+  Fields: agency_account_id (PK), agency_name, phone_number, last_updated_date,
+          is_gtfs, is_out_of_service.
+
+agency_nodes
+  Every transit stop / station / platform for all operators.
+  GTFS source: stops.txt (+ parent_station for hierarchy).
+  Fields:
+    id (PK, auto-increment) — global stop ID used by RAPTOR and the map
+    agency_node_id — GTFS stop_id within that operator
+    agency_account_id — operator code (FK → agency_accounts)
+    agency_node_name, description, latitude, longitude
+    agency_node_type — STOP(AGENCY), STATION, PLATFORM, ENTRANCE/EXIT, GENERIC
+    agency_parent_node_id — FK to parent stop (platform → station)
+    system_parent_node_id — FK → system_nodes (set by DbSync clustering)
+    zone_id, is_out_of_service
+
+system_nodes
+  Merged “same place” clusters across agencies (AZ3-style createSystemNodes).
+  Built only at end of DbSync.py — NOT from raw GTFS files.
+  Fields: system_node_id (PK, UUID), latitude, longitude, n2n_calculated.
+  Each agency stop gets system_parent_node_id pointing here.
+  Used for: map system-node layer, footpaths between co-located stops.
+
+routes
+  GTFS source: routes.txt.
+  Fields: id (PK), route_id (GTFS), agency_account_id, route_short_name,
+          route_long_name, route_description, route_color, route_type, is_out_of_service.
+
+calendar_services
+  One row per GTFS service_id (links trips to a service calendar).
+  GTFS source: distinct service_id values from calendar.txt / calendar_dates.txt
+               plus optional calendar_attributes.txt (description).
+  Fields: service_id (PK int), calendar_service_id (GTFS service_id string),
+          agency_account_id, service_description.
+  trips.service_id FK points here.
+
+  NOTE: RAPTOR does NOT use AZ3’s calendar_service_dates table. Service-day
+  filtering uses the raw GTFS tables below instead.
+
+gtfs_calendars
+  Raw copy of GTFS calendar.txt — weekday ranges per service_id.
+  Fields: agency_account_id, service_id, monday…sunday, start_date, end_date.
+  Used at load time to decide which service_ids run on “today”.
+
+gtfs_calendar_dates
+  Raw copy of GTFS calendar_dates.txt — exceptions (added/removed service days).
+  Fields: agency_account_id, service_id, service_date, exception_type
+          (1 = added, 2 = removed).
+  Used with gtfs_calendars for today’s active services.
+
+shapes + shape_points
+  GTFS source: shapes.txt.
+  shapes: id (PK), shape_id (GTFS), agency_account_id.
+  shape_points: shape_id (FK), latitude, longitude, sequence, distance_travelled.
+  Used for route polylines on the map.
+
+trips
+  GTFS source: trips.txt (+ stop_times for schedule).
+  Fields: id (PK), trip_id (GTFS), trip_name, departure_time, head_sign, direction,
+          route_id (FK), service_id (FK → calendar_services), shape_id (FK),
+          origin_node_id, destination_node_id, status, fixed_trip.
+
+trip_nodes
+  GTFS source: stop_times.txt (one row per stop visit on a trip).
+  Fields: trip_id (FK), agency_node_id (FK → agency_nodes.id), rank (stop sequence),
+          arrival_time, departure_time, arrival_day, departure_day,
+          cum_distance, cum_time, status.
+
+REMOVED / NOT USED
+------------------
+calendar_service_dates — AZ3 expands each service into explicit dates. RAPTOR keeps
+  raw gtfs_calendars + gtfs_calendar_dates instead, so this table is not created
+  and should be empty/dropped if it exists from an older schema.
+
+
+IN-MEMORY STRUCTURES (after db_loader.py)
+-----------------------------------------
+TransitStop   — stop_id = str(agency_nodes.id), lat/lon, agency, system_node_id, footpaths[]
+TransitTrip   — trip_id = "AGENCY:gtfs_trip_id", stop_sequence[], arrival/departure times
+TransitRoute  — route_id = "AGENCY:gtfs_route_id", grouped trip patterns for RAPTOR
+Footpaths     — walking links between all stops sharing the same system_node (≥2 members)
+Load filter   — only trips whose GTFS service_id is active on today’s California date
+                (from gtfs_calendars + gtfs_calendar_dates)
+
+
+COMMANDS
+--------
+  Fresh import:  drop database → python DbSync.py --force
+  Server:        RAPTOR_DATA_SOURCE=postgresql → python server.py
+  Frontend dev:  cd Frontend && npm run dev  (VITE_RAPTOR_API_URL=http://localhost:5004)
+
+Server blocks HTTP until the first PostgreSQL load finishes (~5–15 min for full Bay Area).
+Watch console for [db_load] progress lines; then “LOAD COMPLETE” and uvicorn “Application startup complete”.

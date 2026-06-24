@@ -280,8 +280,25 @@ class Config:
     QUERY_CACHE_TTL_SEC: int = _get_int("RAPTOR_QUERY_CACHE_TTL_SEC", 60)
     QUERY_CACHE_SIZE: int = _get_int("RAPTOR_QUERY_CACHE_SIZE", 512)
 
-    # ----- Output formatting / shapes ------------------------------------ #
+    # ----- PostgreSQL (GTFS persistence) ---------------------------------- #
+    PG_HOST: str = _get_str("PG_HOST", "localhost")
+    PG_PORT: int = _get_int("PG_PORT", 5432)
+    PG_USER: str = _get_str("PG_USER", "postgres")
+    PG_PASSWORD: str = _get_str("PG_PASSWORD", "")
+    PG_DATABASE: str = _get_str("PG_DATABASE", "raptor")
+    PG_ECHO: bool = _get_bool("PG_ECHO", False)
+    # Data source for RaptorRouter: "postgresql" (default) or "files" (legacy txt)
+    DATA_SOURCE: str = _get_str("RAPTOR_DATA_SOURCE", "postgresql").strip().lower()
+
+    # ----- 511.org GTFS API --------------------------------------------- #
+    TRANSIT_API_KEY: str = _get_str("TRANSIT_API_KEY", "")
+
+    # ----- Output formatting --------------------------------------------- #
     SECONDS_PER_DAY: int = 86400
+
+    @classmethod
+    def use_postgresql(cls) -> bool:
+        return cls.DATA_SOURCE in ("postgresql", "postgres", "db")
 
     @staticmethod
     def now_california() -> datetime:
