@@ -108,6 +108,20 @@ def _get_bool(key: str, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _default_pg_sslmode() -> str:
+    """
+    DigitalOcean managed PostgreSQL rejects non-SSL connections.
+    Local dev keeps libpq 'prefer' (SSL if available, else plain).
+    """
+    explicit = os.environ.get("PG_SSLMODE", "").strip()
+    if explicit:
+        return explicit
+    host = os.environ.get("PG_HOST", "localhost").strip().lower()
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return "prefer"
+    return "require"
+
+
 class Config:
     """Immutable-ish container for all runtime configuration."""
 
@@ -286,6 +300,7 @@ class Config:
     PG_USER: str = _get_str("PG_USER", "postgres")
     PG_PASSWORD: str = _get_str("PG_PASSWORD", "")
     PG_DATABASE: str = _get_str("PG_DATABASE", "raptor")
+    PG_SSLMODE: str = _default_pg_sslmode()
     PG_ECHO: bool = _get_bool("PG_ECHO", False)
     # Data source for RaptorRouter: "postgresql" (default) or "files" (legacy txt)
     DATA_SOURCE: str = _get_str("RAPTOR_DATA_SOURCE", "postgresql").strip().lower()

@@ -20,12 +20,28 @@ class Base(DeclarativeBase):
     pass
 
 
+def _pg_connect_kwargs(dbname: str) -> dict:
+    kwargs = {
+        "host": CONFIG.PG_HOST,
+        "port": CONFIG.PG_PORT,
+        "user": CONFIG.PG_USER,
+        "password": CONFIG.PG_PASSWORD,
+        "dbname": dbname,
+    }
+    if CONFIG.PG_SSLMODE:
+        kwargs["sslmode"] = CONFIG.PG_SSLMODE
+    return kwargs
+
+
 def _database_url(database: str | None = None) -> str:
     db = database or CONFIG.PG_DATABASE
-    return (
+    url = (
         f"postgresql+psycopg2://{CONFIG.PG_USER}:{CONFIG.PG_PASSWORD}"
         f"@{CONFIG.PG_HOST}:{CONFIG.PG_PORT}/{db}"
     )
+    if CONFIG.PG_SSLMODE:
+        url += f"?sslmode={CONFIG.PG_SSLMODE}"
+    return url
 
 
 def ensure_database() -> None:
@@ -34,25 +50,13 @@ def ensure_database() -> None:
     from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
 
     try:
-        psycopg2.connect(
-            host=CONFIG.PG_HOST,
-            port=CONFIG.PG_PORT,
-            user=CONFIG.PG_USER,
-            password=CONFIG.PG_PASSWORD,
-            dbname=CONFIG.PG_DATABASE,
-        ).close()
+        psycopg2.connect(**_pg_connect_kwargs(CONFIG.PG_DATABASE)).close()
         return
     except psycopg2.OperationalError as exc:
         if "does not exist" not in str(exc):
             raise
 
-    admin = psycopg2.connect(
-        host=CONFIG.PG_HOST,
-        port=CONFIG.PG_PORT,
-        user=CONFIG.PG_USER,
-        password=CONFIG.PG_PASSWORD,
-        dbname="postgres",
-    )
+    admin = psycopg2.connect(**_pg_connect_kwargs("postgres"))
     admin.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
     try:
         with admin.cursor() as cur:
