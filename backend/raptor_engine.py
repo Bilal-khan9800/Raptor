@@ -666,7 +666,8 @@ class RaptorRouter:
 
     # ----- public query (single source -> single target) ----- #
     def query_range(self, source_stop_id, target_stop_id,
-                    departure_time_seconds=None, window_after=None, window_before=None):
+                    departure_time_seconds=None, window_after=None, window_before=None,
+                    min_transfers: int = 0, max_transfers: Optional[int] = None):
         if source_stop_id not in self.stops or target_stop_id not in self.stops:
             return {"journeys": []}
 
@@ -707,12 +708,14 @@ class RaptorRouter:
         if not departures:
             departures = [seed]
 
-        result = self._run_range_raptor(
+        result = self._run_profile(
             source_seeds=source_seeds,
             target_seeds=target_seeds,
-            departures_desc=departures,
+            departures=departures,
             win_start=win_start,
             win_end=win_end,
+            min_transfers=min_transfers,
+            max_transfers=max_transfers,
         )
 
         if cache_key is not None:
@@ -728,7 +731,9 @@ class RaptorRouter:
                         target_seeds: Dict[str, int],
                         departure_time_seconds: Optional[int] = None,
                         window_before: Optional[int] = None,
-                        window_after: Optional[int] = None):
+                        window_after: Optional[int] = None,
+                        min_transfers: int = 0,
+                        max_transfers: Optional[int] = None):
         """
         Coordinate-aware RAPTOR.
 
@@ -770,12 +775,14 @@ class RaptorRouter:
         departures = self._collect_departures(source_seeds, win_start, win_end)
         if not departures:
             departures = [seed]
-        return self._run_range_raptor(
+        return self._run_profile(
             source_seeds=source_seeds,
             target_seeds=target_seeds,
-            departures_desc=departures,
+            departures=departures,
             win_start=win_start,
             win_end=win_end,
+            min_transfers=min_transfers,
+            max_transfers=max_transfers,
         )
 
     # ----- departure enumeration (time-window pre-filter) ----- #
@@ -801,9 +808,59 @@ class RaptorRouter:
             ordered = [ordered[int(i * step)] for i in range(CONFIG.MAX_DEPARTURES)]
         return ordered
 
+    # ----- profile query: every distinct departure variant in the window ----- #
+    def _run_profile(self, source_seeds, target_seeds, departures,
+                     win_start, win_end,
+                     min_transfers: int = 0, max_transfers: Optional[int] = None):
+        """
+        Return EVERY distinct journey whose first-leg departure falls inside the
+        window — not just the single earliest-arrival one.
+
+        The incremental range-RAPTOR sweep shares one arrival/best state across
+        all departures and only records a journey when it *strictly* improves the
+        target arrival. When several first-leg departures connect to the same
+        later legs they arrive at the same final time, so all but the first are
+        silently dropped. To surface each departure variant, we run an
+        independent (fresh-state) earliest-arrival RAPTOR per departure and merge
+        the distinct results. ``_run_range_raptor`` allocates its own labels on
+        every call, so single-departure invocations are fully self-contained.
+        """
+        merged: List[dict] = []
+        seen: set = set()
+        # Earliest departure first so the merged list is naturally time-ordered.
+        for dep in sorted(set(departures)):
+            res = self._run_range_raptor(
+                source_seeds=source_seeds,
+                target_seeds=target_seeds,
+                departures_desc=[dep],
+                win_start=win_start,
+                win_end=win_end,
+                min_transfers=min_transfers,
+                max_transfers=max_transfers,
+            )
+            for j in res["journeys"]:
+                legs = j["legs"]
+                if not legs:
+                    continue
+                sig = (
+                    legs[0]["departure_time"],
+                    j["arrival_time"],
+                    tuple(leg.get("trip_id") or "walk" for leg in legs),
+                    j.get("target_stop_id"),
+                    j.get("target_walk_seconds", 0),
+                )
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                merged.append(j)
+
+        merged.sort(key=lambda r: r["legs"][0]["departure_time"])
+        return {"journeys": merged}
+
     # ----- the incremental Range RAPTOR sweep ----- #
     def _run_range_raptor(self, source_seeds, target_seeds,
-                          departures_desc, win_start, win_end):
+                          departures_desc, win_start, win_end,
+                          min_transfers: int = 0, max_transfers: Optional[int] = None):
         # Local bindings for the hot loop.
         stops = self.stops
         routes = self.routes
@@ -816,6 +873,8 @@ class RaptorRouter:
         n_stops = len(idx_to_sid)
 
         max_rounds = CONFIG.effective_max_rounds()
+        if max_transfers is not None:
+            max_rounds = min(max_rounds, int(max_transfers) + 1)
         buffer = CONFIG.TRANSFER_BUFFER_SEC
         astar = CONFIG.ENABLE_ASTAR_PRUNING
         max_speed = CONFIG.ASTAR_MAX_SPEED_MPS
@@ -883,7 +942,13 @@ class RaptorRouter:
             except KeyError:
                 continue
 
-        early_stop = CONFIG.EARLY_STOP_FIRST_JOURNEY
+        # When AZ3 (or any caller) asks for journeys with transfers, keep scanning
+        # past the first direct hit instead of bailing on EARLY_STOP_FIRST_JOURNEY.
+        early_stop = (
+            CONFIG.EARLY_STOP_FIRST_JOURNEY
+            and int(min_transfers) == 0
+            and (max_transfers is None or int(max_transfers) == 0)
+        )
         extra_rounds = max(0, CONFIG.EARLY_STOP_EXTRA_ROUNDS)
         target_indices = list(target_idx_to_walk.keys())
 
@@ -1068,6 +1133,10 @@ class RaptorRouter:
             for j in _filter_pareto_optimal(raw):
                 if j["num_transfers"] > CONFIG.MAX_TRANSFERS:
                     continue
+                if j["num_transfers"] < int(min_transfers):
+                    continue
+                if max_transfers is not None and j["num_transfers"] > int(max_transfers):
+                    continue
                 tgt_sid = idx_to_sid[j["target_stop_idx"]]
                 legs = self._reconstruct_path(tgt_sid, j["round"], parent, source_seeds)
                 if not legs:
@@ -1075,9 +1144,16 @@ class RaptorRouter:
                 if sum(1 for leg in legs if leg["type"] == "transit") - 1 > CONFIG.MAX_TRANSFERS:
                     continue
                 first_dep = legs[0]["departure_time"]
-                # Keep only journeys whose first-leg START time is inside the window.
-                # Arrival/end time is intentionally not checked.
-                if not (win_start <= first_dep <= win_end):
+                # Keep only journeys whose EFFECTIVE ORIGIN DEPARTURE (the moment
+                # the traveler leaves the origin) is inside the window. That is the
+                # first-leg time minus the access walk from the origin/source seed
+                # to the first boarded stop — NOT the raw board time. Otherwise a
+                # journey that leaves at 17:56 but only boards its first bus at
+                # 18:10 (after a 14 min walk) would be wrongly dropped by an
+                # 18:00 board-time cutoff. Arrival/end time is never checked.
+                access_walk = int(source_seeds.get(legs[0].get("from_stop_id"), 0))
+                eff_dep = first_dep - access_walk
+                if not (win_start <= eff_dep <= win_end):
                     continue
                 sig = (first_dep, j["arrival_time"],
                        tuple(leg.get("trip_id") or "walk" for leg in legs),

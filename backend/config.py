@@ -299,11 +299,9 @@ class Config:
     PG_PORT: int = _get_int("PG_PORT", 5432)
     PG_USER: str = _get_str("PG_USER", "postgres")
     PG_PASSWORD: str = _get_str("PG_PASSWORD", "")
-    PG_DATABASE: str = _get_str("PG_DATABASE", "raptor")
+    PG_DATABASE: str = _get_str("PG_DATABASE", "az3")
     PG_SSLMODE: str = _default_pg_sslmode()
     PG_ECHO: bool = _get_bool("PG_ECHO", False)
-    # Data source for RaptorRouter: "postgresql" (default) or "files" (legacy txt)
-    DATA_SOURCE: str = _get_str("RAPTOR_DATA_SOURCE", "postgresql").strip().lower()
 
     # ----- 511.org GTFS API --------------------------------------------- #
     TRANSIT_API_KEY: str = _get_str("TRANSIT_API_KEY", "")
@@ -313,7 +311,8 @@ class Config:
 
     @classmethod
     def use_postgresql(cls) -> bool:
-        return cls.DATA_SOURCE in ("postgresql", "postgres", "db")
+        """Transit schedule is always loaded from AZ3 PostgreSQL at startup."""
+        return True
 
     @staticmethod
     def now_california() -> datetime:

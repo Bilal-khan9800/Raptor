@@ -50,10 +50,10 @@ async def _load_data_task():
     global system_nodes_cache, system_links_cache, data_loaded
     try:
         if CONFIG.use_postgresql():
-            print("--- LOADING GTFS from PostgreSQL (first startup can take several minutes) ---")
+            print("--- Loading transit data from AZ3 PostgreSQL ---")
             (
                 stops,
-                routes,                        
+                routes,
                 trips,
                 shapes,
                 system_nodes_cache,
@@ -561,6 +561,153 @@ async def get_route(source: str, target: str, earliest_dep: str | None = None):
     return _finalize_journeys(formatted)
 
 
+@app.get("/api/query-raw")
+async def query_raw(
+    source: str | None = None,
+    target: str | None = None,
+    source_lat: float | None = None,
+    source_lon: float | None = None,
+    target_lat: float | None = None,
+    target_lon: float | None = None,
+    earliest_dep: str | None = None,
+    window_before_sec: int | None = None,
+    window_after_sec: int | None = None,
+    min_transfers: int = 0,
+    max_transfers: int | None = None,
+):
+    """
+    Raw RAPTOR journeys for AZ3 integration.
+
+    Accepts EITHER stop ids (``source`` / ``target``) OR address pins
+    (``source_lat`` + ``source_lon`` / ``target_lat`` + ``target_lon``).
+    Mixed is allowed (address on one side, stop id on the other).
+
+    Returns unformatted legs (trip_id, route_id, stop ids, epoch-second times)
+    so callers can map to their own trip schema.  For coord seeds each journey
+    also carries ``source_walk_seconds`` / ``target_walk_seconds`` describing
+    the pin-to-first-stop and last-stop-to-pin walk.
+
+    Unknown stop ids resolve to an empty journey list (never 400) so that
+    callers can iterate over many candidate stop pairs without special-casing
+    missing nodes.
+    """
+    if not router_instance:
+        return JSONResponse({"error": "Router not initialized"}, status_code=503)
+
+    src_is_coords = source_lat is not None and source_lon is not None
+    tgt_is_coords = target_lat is not None and target_lon is not None
+
+    if not src_is_coords and not source:
+        return JSONResponse(
+            {"error": "Provide either source (stop id) or source_lat+source_lon."},
+            status_code=400,
+        )
+    if not tgt_is_coords and not target:
+        return JSONResponse(
+            {"error": "Provide either target (stop id) or target_lat+target_lon."},
+            status_code=400,
+        )
+
+    dep_seconds = None
+    if earliest_dep:
+        try:
+            dep_seconds = _parse_hms(earliest_dep)
+        except (ValueError, IndexError):
+            return JSONResponse(
+                {"error": "Invalid earliest_dep. Use HH:MM or HH:MM:SS."},
+                status_code=400,
+            )
+
+    diagnostics: dict = {
+        "source": {"lat": source_lat, "lon": source_lon} if src_is_coords else {"stop_id": source},
+        "target": {"lat": target_lat, "lon": target_lon} if tgt_is_coords else {"stop_id": target},
+    }
+
+    # Fast-path: both endpoints are known stop ids -> use query_range (single-seed).
+    if not src_is_coords and not tgt_is_coords:
+        src_known = source in stops_cache
+        tgt_known = target in stops_cache
+        if not src_known or not tgt_known:
+            diagnostics["known"] = {"source": src_known, "target": tgt_known}
+            print(f"[query-raw] unknown stop id(s) source={source} target={target} — returning empty journeys")
+            return {"journeys": [], "diagnostics": {**diagnostics, "reason": "unknown_stop"}}
+
+        result = await asyncio.to_thread(
+            router_instance.query_range,
+            source,
+            target,
+            dep_seconds,
+            window_after_sec,
+            window_before_sec,
+            min_transfers,
+            max_transfers,
+        )
+        journey_count = len(result.get("journeys", [])) if isinstance(result, dict) else 0
+        print(
+            f"[query-raw] source={source} target={target} earliest_dep={earliest_dep} "
+            f"win_before={window_before_sec} win_after={window_after_sec} "
+            f"min_transfers={min_transfers} max_transfers={max_transfers} -> {journey_count} journeys"
+        )
+        result["diagnostics"] = {**diagnostics, "journey_count": journey_count}
+        return result
+
+    # Coord path (at least one endpoint is a pin).
+    try:
+        src_ep = (
+            EndPoint(kind="coords", lat=float(source_lat), lon=float(source_lon))
+            if src_is_coords else EndPoint(kind="stop", stop_id=source)
+        )
+        dst_ep = (
+            EndPoint(kind="coords", lat=float(target_lat), lon=float(target_lon))
+            if tgt_is_coords else EndPoint(kind="stop", stop_id=target)
+        )
+        source_seeds = build_seeds(src_ep, router_instance)
+        target_seeds = build_seeds(dst_ep, router_instance)
+    except ValueError as exc:
+        print(f"[query-raw] seed-building failed: {exc} — returning empty journeys")
+        return {"journeys": [], "diagnostics": {**diagnostics, "reason": "seed_error", "error": str(exc)}}
+
+    if not source_seeds or not target_seeds:
+        print(f"[query-raw] empty seeds src={len(source_seeds)} tgt={len(target_seeds)} — no journeys")
+        return {"journeys": [], "diagnostics": {**diagnostics, "reason": "no_seeds"}}
+
+    result = await asyncio.to_thread(
+        router_instance.query_by_coords,
+        source_seeds,
+        target_seeds,
+        dep_seconds,
+        window_before_sec,
+        window_after_sec,
+        min_transfers,
+        max_transfers,
+    )
+
+    # Annotate each journey with the pin->boarding-stop walk seconds so AZ3
+    # can populate its "origin walk duration" without re-running geometry.
+    for journey in result.get("journeys", []):
+        legs = journey.get("legs", [])
+        if not legs:
+            continue
+        first_stop = legs[0].get("from_stop_id")
+        if first_stop and first_stop in source_seeds:
+            journey["source_walk_seconds"] = int(source_seeds[first_stop])
+        # target_walk_seconds is already emitted by _run_range_raptor for coord
+        # seeds; fall back to the seed dict if it's missing for any reason.
+        if "target_walk_seconds" not in journey:
+            last_stop = legs[-1].get("to_stop_id")
+            if last_stop and last_stop in target_seeds:
+                journey["target_walk_seconds"] = int(target_seeds[last_stop])
+
+    journey_count = len(result.get("journeys", []))
+    print(
+        f"[query-raw] source={diagnostics['source']} target={diagnostics['target']} "
+        f"earliest_dep={earliest_dep} win_before={window_before_sec} win_after={window_after_sec} "
+        f"min_transfers={min_transfers} max_transfers={max_transfers} -> {journey_count} journeys"
+    )
+    result["diagnostics"] = {**diagnostics, "journey_count": journey_count}
+    return result
+
+
 # --------------------------------------------------------------------------- #
 # Universal route-by-coords endpoint (handles all four cases)
 # --------------------------------------------------------------------------- #
@@ -577,6 +724,114 @@ class RouteByCoordsBody(BaseModel):
     earliest_dep: Optional[str] = None  # "HH:MM" or "HH:MM:SS"
     nearest_k: Optional[int] = None
     nearest_radius_m: Optional[float] = None
+
+
+async def _run_query_raw(
+    src: "EndPoint",
+    dst: "EndPoint",
+    *,
+    earliest_dep: Optional[str],
+    nearest_k: Optional[int] = None,
+    nearest_radius_m: Optional[float] = None,
+) -> dict:
+    """
+    Run the same RAPTOR query as ``POST /api/route-by-coords`` but return raw
+    journeys (for AZ3 to map into its own trip format).
+    """
+    diagnostics: dict = {
+        "source": (
+            {"lat": src.lat, "lon": src.lon} if src.kind == "coords"
+            else {"stop_id": src.stop_id}
+        ),
+        "target": (
+            {"lat": dst.lat, "lon": dst.lon} if dst.kind == "coords"
+            else {"stop_id": dst.stop_id}
+        ),
+    }
+
+    try:
+        source_seeds = build_seeds(
+            src, router_instance, k=nearest_k, max_radius_m=nearest_radius_m
+        )
+        target_seeds = build_seeds(
+            dst, router_instance, k=nearest_k, max_radius_m=nearest_radius_m
+        )
+    except ValueError as exc:
+        print(f"[query-raw] seed-building failed: {exc}")
+        return {"journeys": [], "diagnostics": {**diagnostics, "reason": "seed_error", "error": str(exc)}}
+
+    if not source_seeds or not target_seeds:
+        print(f"[query-raw] empty seeds src={len(source_seeds)} tgt={len(target_seeds)}")
+        return {"journeys": [], "diagnostics": {**diagnostics, "reason": "no_seeds"}}
+
+    dep_seconds = None
+    if earliest_dep:
+        try:
+            dep_seconds = _parse_hms(earliest_dep)
+        except (ValueError, IndexError):
+            return JSONResponse(
+                {"error": "Invalid earliest_dep. Use HH:MM or HH:MM:SS."},
+                status_code=400,
+            )
+
+    # Identical call to route_by_coords — window + max transfers from CONFIG env.
+    result = await asyncio.to_thread(
+        router_instance.query_by_coords,
+        source_seeds,
+        target_seeds,
+        dep_seconds,
+    )
+
+    for journey in result.get("journeys", []):
+        legs = journey.get("legs", [])
+        if not legs:
+            continue
+        first_stop = legs[0].get("from_stop_id")
+        if first_stop and first_stop in source_seeds:
+            journey["source_walk_seconds"] = int(source_seeds[first_stop])
+        if "target_walk_seconds" not in journey:
+            last_stop = legs[-1].get("to_stop_id")
+            if last_stop and last_stop in target_seeds:
+                journey["target_walk_seconds"] = int(target_seeds[last_stop])
+
+    journey_count = len(result.get("journeys", [])) if isinstance(result, dict) else 0
+    print(
+        f"[query-raw] source={diagnostics['source']} target={diagnostics['target']} "
+        f"earliest_dep={earliest_dep} -> {journey_count} journeys"
+    )
+    result["diagnostics"] = {**diagnostics, "journey_count": journey_count}
+    return result
+
+
+@app.post("/api/query-raw")
+async def query_raw_post(body: RouteByCoordsBody):
+    """
+    Raw RAPTOR journeys — POST body is **identical** to the Raptor frontend's
+    ``POST /api/route-by-coords`` (``source``, ``target``, optional
+    ``earliest_dep``).  Time window and transfer limits come from Raptor's
+    own env vars (``RAPTOR_WINDOW_*``, ``RAPTOR_MAX_TRANSFERS``).
+    """
+    if not router_instance:
+        return JSONResponse({"error": "Router not initialized"}, status_code=503)
+
+    try:
+        src = EndPoint.from_dict(body.source.model_dump(exclude_none=True))
+        dst = EndPoint.from_dict(body.target.model_dump(exclude_none=True))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    if src.kind == "stop" and dst.kind == "stop" and src.stop_id == dst.stop_id:
+        return JSONResponse(
+            {"error": "Source and destination are the same stop"},
+            status_code=400,
+        )
+
+    return await _run_query_raw(
+        src, dst,
+        earliest_dep=body.earliest_dep,
+        nearest_k=body.nearest_k,
+        nearest_radius_m=body.nearest_radius_m,
+    )
 
 
 def _parse_hms(value: str) -> int:
