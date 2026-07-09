@@ -252,6 +252,25 @@ class Config:
         "RAPTOR_NEAREST_STOPS_TIERS_M",
         "1200,2500,5000,10000,20000,40000",
     )
+    # ----- Address-mode access walk cap (origin + destination) --------- #
+    # Hard cap on the pin<->stop walk when the endpoint is an address (NOT
+    # an agency node). Also drives the "route coverage" seed strategy:
+    # for every unique route that has a stop within this radius, seed the
+    # CLOSEST stop of that route. That way a direct-route option 4 miles
+    # away is never missed just because 12 closer stops exhausted the
+    # nearest-K search.
+    #
+    # NODE mode ignores this entirely: seeds are the picked node + its
+    # same-system-node siblings (via footpaths). No long access walk.
+    # 5 miles = 8046.72 m.
+    ADDRESS_ACCESS_WALK_MAX_M: float = _get_float("RAPTOR_ADDRESS_ACCESS_WALK_MAX_M", 8046.72)
+    # Hard cap on total address-mode seeds per side (safety valve for
+    # very dense areas where 5 mi contains hundreds of routes).
+    ADDRESS_ACCESS_MAX_SEEDS: int = _get_int("RAPTOR_ADDRESS_ACCESS_MAX_SEEDS", 60)
+    # After search, prefer fewer-transfer journeys when a simpler walk-to-
+    # destination option arrives within this many seconds of a multi-transfer
+    # alternative (Google Maps-style "just walk from the last stop").
+    TRANSFER_PREFERENCE_BUFFER_SEC: int = _get_int("RAPTOR_TRANSFER_PREFERENCE_BUFFER_SEC", 900)
     # Use OSRM walking profile (if available) to compute the actual walking
     # polyline / duration between the pin and entry/exit stops. Falls back to
     # straight-line + WALK_SPEED_MPS otherwise.

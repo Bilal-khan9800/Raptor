@@ -83,13 +83,25 @@ def build_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
     """
     Build the {stop_id: walk_seconds} dict that the RAPTOR engine consumes.
 
-    For a stop endpoint -> {stop_id: 0}.
-    For a coords endpoint -> K nearest stops, found via progressive radius
-        expansion (`CONFIG.nearest_stops_tiers()`). The tier list starts
-        small (~1.2 km) and stretches out to ~25 mi so that:
-          * dense-urban pins finish in microseconds with truly nearby stops,
-          * sparse / rural pins still receive far-away seeds rather than 0
-            results (matches the graph-DB behaviour of "always find a ride").
+    * NODE mode (stop endpoint):
+        -> ``{stop_id: 0}``. Only the picked node itself is seeded; the
+        RAPTOR engine then relaxes footpaths, which are built exclusively
+        from same-system-node membership, so the search naturally walks
+        between agency nodes that share a system node without any long
+        cross-system walks.
+
+    * ADDRESS mode (coords endpoint):
+        Two complementary seed sets, merged and capped:
+          1. **K nearest stops** — local access, small walk seconds. Feeds
+             the common case where the pin is next to a stop.
+          2. **Route-coverage set** — the CLOSEST stop of every distinct
+             route within ``ADDRESS_ACCESS_WALK_MAX_M`` (5 miles by
+             default). Guarantees that a direct ride starting from a
+             farther stop is not missed just because K nearest exhausted
+             on a dense cluster serving only 1-2 routes.
+
+        Total seed count is capped at ``ADDRESS_ACCESS_MAX_SEEDS`` (60 by
+        default) — the closest entries win.
 
     The straight-line walk seconds are sufficient for the engine — accurate
     OSRM walking is only computed for the chosen entry/exit stops in the
@@ -102,25 +114,49 @@ def build_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
 
     k = k or CONFIG.NEAREST_STOPS_K
 
-    # Honour an explicit max_radius_m override (test harness, fine-grained UI)
-    # by building a single-tier list capped at that radius; otherwise use the
-    # full progressive tier ladder from CONFIG.
-    if max_radius_m is not None and max_radius_m > 0:
-        tiers = [t for t in CONFIG.nearest_stops_tiers() if t <= max_radius_m]
-        if not tiers or tiers[-1] < max_radius_m:
-            tiers.append(max_radius_m)
-    else:
-        tiers = CONFIG.nearest_stops_tiers()
+    address_cap = float(CONFIG.ADDRESS_ACCESS_WALK_MAX_M)
+    effective_max = max_radius_m if (max_radius_m is not None and max_radius_m > 0) else address_cap
+    effective_max = min(float(effective_max), address_cap)
+
+    tiers = [t for t in CONFIG.nearest_stops_tiers() if t <= effective_max]
+    if not tiers or tiers[-1] < effective_max:
+        tiers.append(effective_max)
 
     nearest = router.nearest_stops_progressive(endpoint.lat, endpoint.lon, k, tiers)
-
-    # Absolute last-resort fallback: even at the largest tier we found nothing
-    # (e.g. the pin is in the middle of the ocean). Try one expansion at 3x
-    # the largest tier so we *always* return something usable for diagnostics.
     if not nearest and tiers:
-        nearest = router.nearest_stops(endpoint.lat, endpoint.lon, k, tiers[-1] * 3.0)
+        nearest = router.nearest_stops(endpoint.lat, endpoint.lon, k, tiers[-1])
 
-    return {sid: walk_s for sid, _d_m, walk_s in nearest}
+    # Route-coverage seeds: closest stop of every distinct route within
+    # ADDRESS_ACCESS_WALK_MAX_M. This is what makes "walk 5 miles to catch
+    # a direct ride" actually work — without it the K-nearest set can miss
+    # every stop of a distant route.
+    coverage = router.stops_covering_routes_within(
+        endpoint.lat, endpoint.lon, effective_max
+    )
+
+    seeds: Dict[str, int] = {}
+    for sid, _d_m, walk_s in nearest:
+        seeds[sid] = min(seeds.get(sid, walk_s), walk_s)
+    added_from_coverage = 0
+    for sid, _d_m, walk_s in coverage:
+        if sid in seeds:
+            continue
+        seeds[sid] = walk_s
+        added_from_coverage += 1
+
+    cap = max(1, int(CONFIG.ADDRESS_ACCESS_MAX_SEEDS))
+    if len(seeds) > cap:
+        # Keep the closest cap entries (smallest walk_seconds wins).
+        trimmed = sorted(seeds.items(), key=lambda kv: kv[1])[:cap]
+        seeds = dict(trimmed)
+
+    print(
+        f"[seeds] address pin ({endpoint.lat:.5f},{endpoint.lon:.5f}) "
+        f"nearest={len(nearest)} route_coverage_added={added_from_coverage} "
+        f"total_seeds={len(seeds)} radius_m={int(effective_max)}"
+    )
+
+    return seeds
 
 
 # --------------------------------------------------------------------------- #
@@ -170,3 +206,187 @@ async def compute_walking_legs_batch(specs: List[Tuple[float, float, float, floa
         return []
     coros = [compute_walking_leg(a, b, c, d) for a, b, c, d in specs]
     return list(await asyncio.gather(*coros, return_exceptions=False))
+
+
+# --------------------------------------------------------------------------- #
+# Destination egress simplification (drop useless final transfer legs)
+# --------------------------------------------------------------------------- #
+def _walk_seconds_if_reachable(
+    from_lat: float,
+    from_lon: float,
+    to_lat: float,
+    to_lon: float,
+) -> Optional[int]:
+    """Walk seconds from a stop to the destination pin, or None if beyond cap."""
+    dist_m = haversine_km(from_lat, from_lon, to_lat, to_lon) * 1000.0
+    if dist_m > float(CONFIG.ADDRESS_ACCESS_WALK_MAX_M):
+        return None
+    return max(1, int(dist_m / max(CONFIG.WALK_SPEED_MPS, 0.1)))
+
+
+def simplify_journey_destination_egress(
+    journey: dict,
+    dest_lat: float,
+    dest_lon: float,
+    stops,
+) -> dict:
+    """
+    If the rider can walk from an earlier stop to the destination pin, drop
+    any remaining transit legs (the "useless second leg" case).
+
+    Example (Google-style):
+        bus leg 1 -> walk to destination
+    instead of:
+        bus leg 1 -> walk transfer -> bus leg 2 -> walk to destination
+    when the transfer point is already within walking distance of the pin.
+    """
+    legs = journey.get("legs") or []
+    if len(legs) < 2:
+        return journey
+
+    transit_total = sum(1 for leg in legs if leg.get("type") == "transit")
+    if transit_total < 2:
+        return journey
+
+    for i, leg in enumerate(legs[:-1]):
+        if leg.get("type") not in ("transit", "walk"):
+            continue
+        stop_id = leg.get("to_stop_id")
+        if not stop_id:
+            continue
+        stop = stops.get(stop_id)
+        if stop is None:
+            continue
+
+        walk_s = _walk_seconds_if_reachable(stop.lat, stop.lon, dest_lat, dest_lon)
+        if walk_s is None:
+            continue
+
+        transit_before = sum(1 for l in legs[: i + 1] if l.get("type") == "transit")
+        if transit_before < 1 or transit_before >= transit_total:
+            continue
+
+        arr = int(leg.get("arrival_time", 0))
+        simplified = dict(journey)
+        simplified["legs"] = legs[: i + 1]
+        simplified["num_transfers"] = max(0, transit_before - 1)
+        simplified["target_stop_id"] = stop_id
+        simplified["target_walk_seconds"] = walk_s
+        simplified["stop_arrival"] = arr
+        simplified["arrival_time"] = arr + walk_s
+        simplified["egress_simplified"] = True
+        print(
+            f"[egress] simplified {transit_total}-leg journey -> "
+            f"{transit_before} transit leg(s) + {walk_s}s walk to pin "
+            f"(stop {stop_id})"
+        )
+        return simplified
+
+    return journey
+
+
+def simplify_journeys_destination_egress(
+    journeys: List[dict],
+    dest_lat: float,
+    dest_lon: float,
+    stops,
+) -> List[dict]:
+    if not journeys:
+        return []
+    return [
+        simplify_journey_destination_egress(j, dest_lat, dest_lon, stops)
+        for j in journeys
+    ]
+
+
+def _journey_identity_key(journey: dict) -> tuple:
+    legs = journey.get("legs") or []
+    transit = tuple(
+        leg.get("trip_id") or leg.get("from_stop_id")
+        for leg in legs
+        if leg.get("type") == "transit"
+    )
+    first_dep = legs[0].get("departure_time") if legs else None
+    return (first_dep, transit, journey.get("target_stop_id"))
+
+
+def filter_prefer_fewer_transfers(journeys: List[dict]) -> List[dict]:
+    """
+    Drop multi-transfer journeys when a fewer-transfer option arrives within
+    TRANSFER_PREFERENCE_BUFFER_SEC (default 15 min) — matches Google Maps
+    tendency to show walk-to-destination instead of a redundant last leg.
+    """
+    if not journeys:
+        return []
+
+    buffer_sec = max(0, int(CONFIG.TRANSFER_PREFERENCE_BUFFER_SEC))
+    ordered = sorted(
+        journeys,
+        key=lambda j: (j.get("num_transfers", 99), j.get("arrival_time", 0)),
+    )
+    kept: List[dict] = []
+    for j in ordered:
+        nt = int(j.get("num_transfers", 0))
+        arr = int(j.get("arrival_time", 0))
+        dominated = any(
+            int(k.get("num_transfers", 0)) < nt
+            and int(k.get("arrival_time", 0)) <= arr + buffer_sec
+            for k in kept
+        )
+        if dominated:
+            continue
+        kept.append(j)
+
+    # De-duplicate identical simplified / original pairs.
+    seen: set = set()
+    unique: List[dict] = []
+    for j in kept:
+        key = _journey_identity_key(j)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(j)
+    return unique
+
+
+def annotate_journey_walk_seconds(
+    journeys: List[dict],
+    source_seeds: Dict[str, int],
+    target_seeds: Dict[str, int],
+) -> None:
+    """Fill source_walk_seconds / target_walk_seconds on each journey in place."""
+    for journey in journeys:
+        legs = journey.get("legs") or []
+        if not legs:
+            continue
+        first_stop = legs[0].get("from_stop_id")
+        if first_stop and first_stop in source_seeds:
+            journey["source_walk_seconds"] = int(source_seeds[first_stop])
+        if "target_walk_seconds" not in journey:
+            last_stop = legs[-1].get("to_stop_id")
+            if last_stop and last_stop in target_seeds:
+                journey["target_walk_seconds"] = int(target_seeds[last_stop])
+
+
+def postprocess_address_destination_journeys(
+    result: dict,
+    dst_ep: EndPoint,
+    source_seeds: Dict[str, int],
+    target_seeds: Dict[str, int],
+    stops,
+) -> dict:
+    """Simplify egress walks, prefer fewer transfers, re-annotate walk seconds."""
+    journeys = result.get("journeys") or []
+    if dst_ep.kind == "coords":
+        before = len(journeys)
+        journeys = simplify_journeys_destination_egress(
+            journeys, dst_ep.lat, dst_ep.lon, stops
+        )
+        journeys = filter_prefer_fewer_transfers(journeys)
+        after = len(journeys)
+        if after != before:
+            print(f"[egress] journeys {before} -> {after} after simplification")
+
+    annotate_journey_walk_seconds(journeys, source_seeds, target_seeds)
+    result["journeys"] = journeys
+    return result

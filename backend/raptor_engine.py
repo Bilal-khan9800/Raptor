@@ -645,6 +645,64 @@ class RaptorRouter:
         candidates.sort(key=lambda x: x[1])
         return candidates[:k]
 
+    def stops_covering_routes_within(
+        self,
+        lat: float,
+        lon: float,
+        max_radius_m: float,
+    ) -> List[Tuple[str, float, int]]:
+        """
+        For every distinct route with at least one stop within ``max_radius_m``
+        of (lat, lon), return the CLOSEST such stop.
+
+        Purpose (address-mode seed coverage): guarantee that a direct-route
+        journey via a far stop can be discovered without exploding the seed
+        count. Using K nearest alone can starve on a dense cluster of stops
+        that all serve the same handful of routes, leaving farther routes
+        unreachable even if a direct ride exists.
+
+        Returns [(stop_id, dist_m, walk_seconds), ...] sorted by distance.
+        Never returns duplicates.
+        """
+        cell = self._coord_grid_cell_deg
+        if cell <= 0 or max_radius_m <= 0:
+            return []
+
+        walk_speed = CONFIG.WALK_SPEED_MPS or 1.0
+        gx = int(lat / cell)
+        gy = int(lon / cell)
+        cell_m = cell * 111000.0
+        max_cells = max(1, int(math.ceil(max_radius_m / cell_m)) + 1)
+
+        best_per_route: Dict[str, Tuple[str, float, int]] = {}
+        seen_stops: set = set()
+
+        for dx in range(-max_cells, max_cells + 1):
+            for dy in range(-max_cells, max_cells + 1):
+                for stop in self._coord_grid.get((gx + dx, gy + dy), ()):
+                    sid = stop.stop_id
+                    if sid in seen_stops:
+                        continue
+                    seen_stops.add(sid)
+                    d_m = haversine_m(lat, lon, stop.lat, stop.lon)
+                    if d_m > max_radius_m:
+                        continue
+                    walk_s = int(d_m / walk_speed)
+                    for rid in self.stop_to_routes.get(sid, ()):
+                        prev = best_per_route.get(rid)
+                        if prev is None or d_m < prev[1]:
+                            best_per_route[rid] = (sid, d_m, walk_s)
+
+        seen_out: set = set()
+        out: List[Tuple[str, float, int]] = []
+        for sid, d_m, walk_s in best_per_route.values():
+            if sid in seen_out:
+                continue
+            seen_out.add(sid)
+            out.append((sid, d_m, walk_s))
+        out.sort(key=lambda x: x[1])
+        return out
+
     def nearest_stops_progressive(self, lat: float, lon: float, k: int,
                                   tiers_m) -> List[Tuple[str, float, float]]:
         """

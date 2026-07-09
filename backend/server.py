@@ -9,8 +9,10 @@ The hot path supports four request shapes:
 """
 
 import asyncio
+import os
+import threading
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -25,9 +27,15 @@ from pydantic import BaseModel
 from config import CONFIG, CALIF_TZ, GTFS_DATA_DIR
 from raptor_engine import load_all_data, RaptorRouter
 from db_loader import load_all_data_from_db
+from footpath_sync import refresh_footpaths_incremental
 from carpool import CarpoolService
 from osrm_client import close_all as close_osrm
-from address_search import EndPoint, build_seeds, compute_walking_legs_batch
+from address_search import (
+    EndPoint,
+    build_seeds,
+    compute_walking_legs_batch,
+    postprocess_address_destination_journeys,
+)
 import geocoding
 
 # --------------------------------------------------------------------------- #
@@ -40,6 +48,13 @@ shapes_cache: dict = {}
 system_nodes_cache: list = []
 system_links_cache: list = []
 data_loaded = False
+# Memory-sync state: True while an in-process reload of the schedule from the
+# AZ3 PostgreSQL DB is running (triggered from the AZ3 frontend). Callers poll
+# /api/status to know when the new service-date trips are live in memory.
+sync_in_progress = False
+last_sync_error: str | None = None
+last_sync_finished_at: str | None = None
+router_lock = threading.Lock()
 
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
 
@@ -72,6 +87,7 @@ async def _load_data_task():
             f"LOAD COMPLETE. Stops: {len(stops)}, "
             f"System nodes: {len(system_nodes_cache)}"
         )
+        print("[server] incremental footpath refresh: POST /api/footpaths/refresh")
 
         if CONFIG.CARPOOL_ENABLED:
             carpool_service = CarpoolService(router_instance)
@@ -90,12 +106,91 @@ async def _load_data_task():
         traceback.print_exc()
 
 
+# --------------------------------------------------------------------------- #
+# Daily memory sync (cron)
+# --------------------------------------------------------------------------- #
+# Reload the in-memory schedule from PostgreSQL every day at a fixed California
+# wall-clock time so trips for the new service date go live automatically —
+# without a manual "Memory Sync" click or a process restart.
+DAILY_SYNC_ENABLED = os.environ.get("RAPTOR_DAILY_SYNC_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+DAILY_SYNC_TIME = os.environ.get("RAPTOR_DAILY_SYNC_TIME", "01:30").strip()  # HH:MM, California time
+
+
+def _parse_daily_sync_time(value: str) -> Tuple[int, int]:
+    """Parse an HH:MM string into (hour, minute); falls back to 01:15."""
+    try:
+        h_str, m_str = value.split(":")
+        hour, minute = int(h_str), int(m_str)
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    except (ValueError, AttributeError):
+        pass
+    print(f"[cron] invalid RAPTOR_DAILY_SYNC_TIME '{value}', defaulting to 01:30")
+    return 1, 30
+
+
+def _seconds_until_next_daily_sync(hour: int, minute: int) -> float:
+    """Seconds from now until the next California-local occurrence of hour:minute.
+
+    Uses pytz.localize() on a naive datetime so the result stays correct across
+    daylight-saving transitions (fixed-offset .replace() would drift by an hour).
+    """
+    now = CONFIG.now_california()
+    naive_now = now.replace(tzinfo=None)
+    naive_target = naive_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if naive_target <= naive_now:
+        naive_target += timedelta(days=1)
+    target = CALIF_TZ.localize(naive_target)
+    return max(1.0, (target - now).total_seconds())
+
+
+async def _daily_memory_sync_scheduler():
+    """Background task: sleep until the configured California time, then run an
+    in-process memory sync. Repeats forever. Cancelled on shutdown."""
+    global sync_in_progress, last_sync_error
+    hour, minute = _parse_daily_sync_time(DAILY_SYNC_TIME)
+    print(f"[cron] daily memory sync scheduled for {hour:02d}:{minute:02d} America/Los_Angeles")
+    while True:
+        wait = _seconds_until_next_daily_sync(hour, minute)
+        next_run = CONFIG.now_california() + timedelta(seconds=wait)
+        print(f"[cron] next memory sync at {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')} (in {wait/3600:.2f}h)")
+        try:
+            await asyncio.sleep(wait)
+        except asyncio.CancelledError:
+            print("[cron] daily memory sync scheduler stopped")
+            raise
+        if sync_in_progress:
+            # A manual sync is already running — skip this tick.
+            print("[cron] skipping scheduled sync (a memory sync is already in progress)")
+            continue
+        print("[cron] triggering scheduled daily memory sync")
+        sync_in_progress = True
+        last_sync_error = None
+        try:
+            await _run_memory_sync()
+        except Exception as exc:  # noqa: BLE001 — never let the scheduler die
+            print(f"[cron] scheduled memory sync error: {exc}")
+        # Small guard so we don't immediately re-enter the same minute.
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await _load_data_task()
+    cron_task: Optional[asyncio.Task] = None
+    if DAILY_SYNC_ENABLED:
+        cron_task = asyncio.create_task(_daily_memory_sync_scheduler())
+    else:
+        print("[cron] daily memory sync disabled (RAPTOR_DAILY_SYNC_ENABLED=false)")
     try:
         yield
     finally:
+        if cron_task is not None:
+            cron_task.cancel()
+            try:
+                await cron_task
+            except asyncio.CancelledError:
+                pass
         await close_osrm()
         await geocoding.close()
 
@@ -416,6 +511,9 @@ async def get_status():
         "default_departure": default_dep[:5] if not CONFIG.LEAVE_NOW else None,
         "search_departure_fixed": not CONFIG.LEAVE_NOW,
         "data_loaded": data_loaded,
+        "sync_in_progress": sync_in_progress,
+        "last_sync_error": last_sync_error,
+        "last_sync_finished_at": last_sync_finished_at,
         "max_transfers": CONFIG.MAX_TRANSFERS,
         "max_rounds": CONFIG.effective_max_rounds(),
         "max_carpool_options": CONFIG.MAX_CARPOOL_JOURNEY_OPTIONS,
@@ -423,11 +521,139 @@ async def get_status():
         "nearest_stops_k": CONFIG.NEAREST_STOPS_K,
         "nearest_stops_max_radius_m": CONFIG.NEAREST_STOPS_MAX_RADIUS_M,
         "nearest_stops_tiers_m": CONFIG.nearest_stops_tiers(),
+        "address_access_walk_max_m": CONFIG.ADDRESS_ACCESS_WALK_MAX_M,
+        "address_access_max_seeds": CONFIG.ADDRESS_ACCESS_MAX_SEEDS,
+        "transfer_preference_buffer_sec": CONFIG.TRANSFER_PREFERENCE_BUFFER_SEC,
         "early_stop_first_journey": CONFIG.EARLY_STOP_FIRST_JOURNEY,
         "early_stop_extra_rounds": CONFIG.EARLY_STOP_EXTRA_ROUNDS,
         "places_enabled": geocoding.geocoding_available(),
         "service_day_filter": CONFIG.SERVICE_DAY_FILTER,
     }
+
+
+async def _run_memory_sync():
+    """Reload the schedule for the current service date and rebuild the router
+    in-process. Runs off the event loop; guarded by the sync_in_progress flag."""
+    global sync_in_progress, last_sync_error, last_sync_finished_at
+    from datetime import datetime, timezone
+    try:
+        print("--- MEMORY SYNC: reloading schedule from AZ3 PostgreSQL ---")
+        await _load_data_task()
+        last_sync_error = None
+        print("--- MEMORY SYNC: complete ---")
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        last_sync_error = str(exc)
+        print(f"--- MEMORY SYNC FAILED: {exc} ---")
+        traceback.print_exc()
+    finally:
+        last_sync_finished_at = datetime.now(timezone.utc).isoformat()
+        sync_in_progress = False
+
+
+class FootpathRefreshBody(BaseModel):
+    system_node_ids: List[str] = []
+    new_stop_ids: List[str] = []
+    removed_stop_ids: List[str] = []
+    removed_system_node_ids: List[str] = []
+
+
+class ReloadBody(BaseModel):
+    """Optional body for POST /api/reload.
+
+    mode=full (default): reload entire schedule from PostgreSQL.
+    mode=footpaths: incremental footpath patch only (system-node changes).
+    """
+    mode: str = "full"
+    system_node_ids: List[str] = []
+    new_stop_ids: List[str] = []
+    removed_stop_ids: List[str] = []
+    removed_system_node_ids: List[str] = []
+
+
+@app.post("/api/reload")
+async def reload_data(body: ReloadBody | None = None):
+    """Trigger reload. Default: full in-process memory sync from PostgreSQL.
+
+    Pass ``{"mode": "footpaths", "system_node_ids": [...]}`` for incremental
+    footpath-only updates after AZ3 system-node merge/detach/create.
+    """
+    payload = body or ReloadBody()
+    if payload.mode == "footpaths":
+        if not payload.system_node_ids and not payload.new_stop_ids and not payload.removed_stop_ids:
+            return JSONResponse(
+                {"error": "footpaths mode requires system_node_ids, new_stop_ids, or removed_stop_ids"},
+                status_code=400,
+            )
+        fp_body = FootpathRefreshBody(
+            system_node_ids=payload.system_node_ids,
+            new_stop_ids=payload.new_stop_ids,
+            removed_stop_ids=payload.removed_stop_ids,
+            removed_system_node_ids=payload.removed_system_node_ids,
+        )
+        try:
+            result = await asyncio.to_thread(_do_footpath_refresh, fp_body)
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            return JSONResponse({"error": str(exc)}, status_code=500)
+        if result.get("status") == "not_loaded":
+            return JSONResponse(result, status_code=503)
+        return result
+
+    global sync_in_progress, last_sync_error
+    if sync_in_progress:
+        return {"status": "already_running", "sync_in_progress": True}
+    sync_in_progress = True
+    last_sync_error = None
+    asyncio.create_task(_run_memory_sync())
+    return {
+        "status": "started",
+        "sync_in_progress": True,
+        "service_date": CONFIG.today_california().isoformat(),
+    }
+
+
+def _do_footpath_refresh(body: FootpathRefreshBody) -> dict:
+    """Run incremental footpath patch on the live router (thread-safe)."""
+    global system_nodes_cache, system_links_cache
+    if router_instance is None or not data_loaded:
+        return {"status": "not_loaded", "message": "RAPTOR data not loaded yet"}
+    with router_lock:
+        stats, sn_out, sl_out = refresh_footpaths_incremental(
+            router_instance,
+            system_node_ids=body.system_node_ids,
+            new_stop_ids=body.new_stop_ids,
+            removed_stop_ids=body.removed_stop_ids,
+            removed_system_node_ids=body.removed_system_node_ids,
+        )
+        system_nodes_cache = sn_out
+        system_links_cache = sl_out
+        return {"status": "ok", **stats}
+
+
+@app.post("/api/footpaths/refresh")
+async def refresh_footpaths(body: FootpathRefreshBody):
+    """Incremental in-memory footpath update after AZ3 system-node changes.
+
+    Re-reads membership for the listed system nodes from PostgreSQL, clears
+    stale footpaths among affected agency stops, and rebuilds pairwise
+    footpaths within each system node — without a full schedule reload.
+    """
+    if not body.system_node_ids and not body.new_stop_ids and not body.removed_stop_ids:
+        return JSONResponse(
+            {"error": "At least one of system_node_ids, new_stop_ids, or removed_stop_ids is required"},
+            status_code=400,
+        )
+    try:
+        result = await asyncio.to_thread(_do_footpath_refresh, body)
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        return JSONResponse({"error": str(exc)}, status_code=500)
+    if result.get("status") == "not_loaded":
+        return JSONResponse(result, status_code=503)
+    return result
 
 
 @app.get("/api/window-for-departure")
@@ -682,21 +908,9 @@ async def query_raw(
         max_transfers,
     )
 
-    # Annotate each journey with the pin->boarding-stop walk seconds so AZ3
-    # can populate its "origin walk duration" without re-running geometry.
-    for journey in result.get("journeys", []):
-        legs = journey.get("legs", [])
-        if not legs:
-            continue
-        first_stop = legs[0].get("from_stop_id")
-        if first_stop and first_stop in source_seeds:
-            journey["source_walk_seconds"] = int(source_seeds[first_stop])
-        # target_walk_seconds is already emitted by _run_range_raptor for coord
-        # seeds; fall back to the seed dict if it's missing for any reason.
-        if "target_walk_seconds" not in journey:
-            last_stop = legs[-1].get("to_stop_id")
-            if last_stop and last_stop in target_seeds:
-                journey["target_walk_seconds"] = int(target_seeds[last_stop])
+    result = postprocess_address_destination_journeys(
+        result, dst_ep, source_seeds, target_seeds, stops_cache
+    )
 
     journey_count = len(result.get("journeys", []))
     print(
@@ -724,6 +938,12 @@ class RouteByCoordsBody(BaseModel):
     earliest_dep: Optional[str] = None  # "HH:MM" or "HH:MM:SS"
     nearest_k: Optional[int] = None
     nearest_radius_m: Optional[float] = None
+    # Optional caller-supplied departure window (seconds). When provided (e.g. by
+    # AZ3), RAPTOR uses [earliest_dep - window_before_sec, earliest_dep +
+    # window_after_sec] instead of its own env-configured window, so external
+    # callers can force an identical search window for fair comparisons.
+    window_before_sec: Optional[int] = None
+    window_after_sec: Optional[int] = None
 
 
 async def _run_query_raw(
@@ -733,6 +953,8 @@ async def _run_query_raw(
     earliest_dep: Optional[str],
     nearest_k: Optional[int] = None,
     nearest_radius_m: Optional[float] = None,
+    window_before_sec: Optional[int] = None,
+    window_after_sec: Optional[int] = None,
 ) -> dict:
     """
     Run the same RAPTOR query as ``POST /api/route-by-coords`` but return raw
@@ -774,25 +996,34 @@ async def _run_query_raw(
                 status_code=400,
             )
 
-    # Identical call to route_by_coords — window + max transfers from CONFIG env.
+    # --- Departure window selection ---------------------------------------
+    # PREVIOUS behaviour (kept for reference): the window came entirely from the
+    # RAPTOR server env (RAPTOR_WINDOW_* / RAPTOR_FIXED_DEPARTURE_WINDOW_SEC),
+    # i.e. query_by_coords was called with no window override:
+    #
+    #     result = await asyncio.to_thread(
+    #         router_instance.query_by_coords,
+    #         source_seeds,
+    #         target_seeds,
+    #         dep_seconds,
+    #     )
+    #
+    # NEW behaviour: when the caller (AZ3) supplies a window, use it so both the
+    # AZ3 graph search and RAPTOR search the exact same time range. If the caller
+    # omits it, window_before/after stay None and query_by_coords falls back to
+    # the server env window (original behaviour preserved for other callers).
     result = await asyncio.to_thread(
         router_instance.query_by_coords,
         source_seeds,
         target_seeds,
         dep_seconds,
+        window_before_sec,
+        window_after_sec,
     )
 
-    for journey in result.get("journeys", []):
-        legs = journey.get("legs", [])
-        if not legs:
-            continue
-        first_stop = legs[0].get("from_stop_id")
-        if first_stop and first_stop in source_seeds:
-            journey["source_walk_seconds"] = int(source_seeds[first_stop])
-        if "target_walk_seconds" not in journey:
-            last_stop = legs[-1].get("to_stop_id")
-            if last_stop and last_stop in target_seeds:
-                journey["target_walk_seconds"] = int(target_seeds[last_stop])
+    result = postprocess_address_destination_journeys(
+        result, dst, source_seeds, target_seeds, router_instance.stops
+    )
 
     journey_count = len(result.get("journeys", [])) if isinstance(result, dict) else 0
     print(
@@ -831,6 +1062,8 @@ async def query_raw_post(body: RouteByCoordsBody):
         earliest_dep=body.earliest_dep,
         nearest_k=body.nearest_k,
         nearest_radius_m=body.nearest_radius_m,
+        window_before_sec=body.window_before_sec,
+        window_after_sec=body.window_after_sec,
     )
 
 
@@ -890,6 +1123,10 @@ async def route_by_coords(body: RouteByCoordsBody):
     result = await asyncio.to_thread(
         router_instance.query_by_coords,
         source_seeds, target_seeds, dep_seconds,
+    )
+
+    result = postprocess_address_destination_journeys(
+        result, dst, source_seeds, target_seeds, stops_cache
     )
 
     src_lat, src_lon, src_label = _endpoint_pin_coords(src)
