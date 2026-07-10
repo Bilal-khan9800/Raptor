@@ -101,6 +101,8 @@ async def _load_data_task():
                     await carpool_service.load(stops_cache)
             except Exception as exc:
                 print(f"[carpool] init failed: {exc}")
+            active_carpool_rides = sum(1 for r in carpool_service.rides.values() if r.status == "active")
+            print(f"[carpool] {active_carpool_rides} carpool ride(s) in memory after load/sync")
 
         await sio.emit("sync_complete", {"total_stops": len(stops)})
     except Exception as exc:
@@ -1047,14 +1049,17 @@ async def _run_query_raw(
     # omits it, window_before/after stay None and query_by_coords falls back to
     # the server env window (original behaviour preserved for other callers).
     #
-    # The seed dicts built above are re-derived (and, on zero acceptable
-    # journeys, expanded to nearby stops) inside _search_with_node_fallback -
-    # diagnostics.source/target still report the originally-selected node/pin
-    # (built from src/dst directly, above), independent of any fallback.
+    # The seed dicts built above are reused as-is (passed straight through) so
+    # _search_with_node_fallback doesn't redo the same K-NN + route-coverage
+    # expansion a second time; on zero acceptable journeys it still expands to
+    # nearby stops internally. diagnostics.source/target still report the
+    # originally-selected node/pin (built from src/dst directly, above),
+    # independent of any fallback.
     result, source_seeds, target_seeds, fallback_used = await _search_with_node_fallback(
         src, dst, k=nearest_k, max_radius_m=nearest_radius_m,
         dep_seconds=dep_seconds,
         window_before_sec=window_before_sec, window_after_sec=window_after_sec,
+        source_seeds=source_seeds, target_seeds=target_seeds,
     )
 
     result = await postprocess_address_destination_journeys(
@@ -1130,6 +1135,8 @@ async def _search_with_node_fallback(
     dep_seconds: Optional[int],
     window_before_sec: Optional[int] = None,
     window_after_sec: Optional[int] = None,
+    source_seeds: Optional[dict] = None,
+    target_seeds: Optional[dict] = None,
 ):
     """
     Run the primary RAPTOR search (picked node seeded alone at walk-cost 0,
@@ -1149,9 +1156,15 @@ async def _search_with_node_fallback(
 
     Returns (result, source_seeds, target_seeds, fallback_used) where
     fallback_used is {"source": bool, "target": bool}.
+
+    `source_seeds`/`target_seeds` may be passed in already built (callers that
+    validated non-empty seeds before invoking this) to avoid recomputing the
+    same K-NN + route-coverage expansion twice per request.
     """
-    source_seeds = build_seeds(src, router_instance, k=k, max_radius_m=max_radius_m)
-    target_seeds = build_seeds(dst, router_instance, k=k, max_radius_m=max_radius_m)
+    if source_seeds is None:
+        source_seeds = build_seeds(src, router_instance, k=k, max_radius_m=max_radius_m)
+    if target_seeds is None:
+        target_seeds = build_seeds(dst, router_instance, k=k, max_radius_m=max_radius_m)
 
     result = await asyncio.to_thread(
         router_instance.query_by_coords,
@@ -1228,6 +1241,7 @@ async def route_by_coords(body: RouteByCoordsBody):
     result, source_seeds, target_seeds, fallback_used = await _search_with_node_fallback(
         src, dst, k=body.nearest_k, max_radius_m=body.nearest_radius_m,
         dep_seconds=dep_seconds,
+        source_seeds=source_seeds, target_seeds=target_seeds,
     )
 
     result = await postprocess_address_destination_journeys(
