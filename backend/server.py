@@ -35,6 +35,8 @@ from address_search import (
     build_seeds,
     compute_walking_legs_batch,
     postprocess_address_destination_journeys,
+    _first_transit_board_stop_id,
+    _egress_stop_id,
 )
 import geocoding
 
@@ -312,8 +314,8 @@ def _collect_journey_walk_specs(journeys, src, dst, src_lat, src_lon, dst_lat, d
         leg_keys: list = []
 
         if src.is_coords:
-            entry_stop_id = legs[0]["from_stop_id"]
-            entry_stop = stops_cache.get(entry_stop_id)
+            entry_stop_id = _first_transit_board_stop_id(legs)
+            entry_stop = stops_cache.get(entry_stop_id) if entry_stop_id else None
             if entry_stop:
                 entry_key = ("src", entry_stop_id)
                 walk_specs.setdefault(
@@ -322,8 +324,8 @@ def _collect_journey_walk_specs(journeys, src, dst, src_lat, src_lon, dst_lat, d
                 )
 
         if dst.is_coords:
-            exit_stop_id = legs[-1]["to_stop_id"]
-            exit_stop = stops_cache.get(exit_stop_id)
+            exit_stop_id = _egress_stop_id(journey, legs)
+            exit_stop = stops_cache.get(exit_stop_id) if exit_stop_id else None
             if exit_stop:
                 exit_key = ("dst", exit_stop_id)
                 walk_specs.setdefault(
@@ -908,8 +910,8 @@ async def query_raw(
         max_transfers,
     )
 
-    result = postprocess_address_destination_journeys(
-        result, dst_ep, source_seeds, target_seeds, stops_cache
+    result = await postprocess_address_destination_journeys(
+        result, src_ep, dst_ep, source_seeds, target_seeds, stops_cache
     )
 
     journey_count = len(result.get("journeys", []))
@@ -1021,8 +1023,8 @@ async def _run_query_raw(
         window_after_sec,
     )
 
-    result = postprocess_address_destination_journeys(
-        result, dst, source_seeds, target_seeds, router_instance.stops
+    result = await postprocess_address_destination_journeys(
+        result, src, dst, source_seeds, target_seeds, router_instance.stops
     )
 
     journey_count = len(result.get("journeys", [])) if isinstance(result, dict) else 0
@@ -1125,8 +1127,8 @@ async def route_by_coords(body: RouteByCoordsBody):
         source_seeds, target_seeds, dep_seconds,
     )
 
-    result = postprocess_address_destination_journeys(
-        result, dst, source_seeds, target_seeds, stops_cache
+    result = await postprocess_address_destination_journeys(
+        result, src, dst, source_seeds, target_seeds, stops_cache
     )
 
     src_lat, src_lon, src_label = _endpoint_pin_coords(src)

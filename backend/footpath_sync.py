@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from config import CONFIG
 from db.base import SessionLocal
 from raptor_engine import RaptorRouter, TransitStop, haversine_m, _compute_footpaths_from_system_nodes
 from system_nodes import load_system_nodes_from_db
@@ -90,16 +91,18 @@ def _fetch_stop_rows(session: Session, stop_ids: List[str]) -> List[dict]:
     return session.execute(
         text(
             """
-            SELECT id, agency_node_name, latitude, longitude,
-                   agency_account_id, system_parent_node_id
-            FROM agency_nodes
-            WHERE id = ANY(:ids)
-              AND is_out_of_service = false
-              AND latitude IS NOT NULL
-              AND longitude IS NOT NULL
+            SELECT an.id, an.agency_node_name, an.latitude, an.longitude,
+                   an.agency_account_id, an.system_parent_node_id,
+                   COALESCE(nt.rider_transit_time, :default_rtt_min) AS rider_transit_time
+            FROM agency_nodes an
+            LEFT OUTER JOIN node_templates nt ON an.node_template_id = nt.node_template_id
+            WHERE an.id = ANY(:ids)
+              AND an.is_out_of_service = false
+              AND an.latitude IS NOT NULL
+              AND an.longitude IS NOT NULL
             """
         ),
-        {"ids": [int(s) for s in stop_ids]},
+        {"ids": [int(s) for s in stop_ids], "default_rtt_min": CONFIG.DEFAULT_RIDER_TRANSIT_TIME_MIN},
     ).mappings().all()
 
 
@@ -111,6 +114,7 @@ def _upsert_stops_in_router(router: RaptorRouter, rows: List[dict]) -> List[str]
         sn_id = row["system_parent_node_id"]
         lat = float(row["latitude"])
         lon = float(row["longitude"])
+        rtt_sec = int(row["rider_transit_time"] or 0) * 60
         existing = router.stops.get(stop_key)
         if existing is None:
             router.stops[stop_key] = TransitStop(
@@ -120,6 +124,7 @@ def _upsert_stops_in_router(router: RaptorRouter, rows: List[dict]) -> List[str]
                 lon,
                 row["agency_account_id"],
                 system_node_id=str(sn_id) if sn_id else None,
+                rider_transit_time_sec=rtt_sec,
             )
             router._ensure_stop_idx(stop_key)
         else:
@@ -128,6 +133,7 @@ def _upsert_stops_in_router(router: RaptorRouter, rows: List[dict]) -> List[str]
             existing.lon = lon
             existing.agency_id = row["agency_account_id"]
             existing.system_node_id = str(sn_id) if sn_id else None
+            existing.rider_transit_time_sec = rtt_sec
         touched.append(stop_key)
     return touched
 

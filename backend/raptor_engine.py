@@ -39,9 +39,11 @@ INF = float("inf")
 # Data model (slotted for memory efficiency)
 # --------------------------------------------------------------------------- #
 class TransitStop:
-    __slots__ = ("stop_id", "name", "lat", "lon", "agency_id", "system_node_id", "footpaths", "idx")
+    __slots__ = ("stop_id", "name", "lat", "lon", "agency_id", "system_node_id",
+                 "footpaths", "idx", "rider_transit_time_sec")
 
-    def __init__(self, stop_id, name, lat, lon, agency_id, system_node_id=None):
+    def __init__(self, stop_id, name, lat, lon, agency_id, system_node_id=None,
+                 rider_transit_time_sec: int = 0):
         self.stop_id = stop_id
         self.name = name
         self.lat = lat
@@ -51,6 +53,11 @@ class TransitStop:
         # Sorted by walk_seconds (ascending) so Early Pruning can break out fast.
         self.footpaths: List[Tuple[str, int]] = []  # (to_stop_id, walk_seconds)
         self.idx: int = -1  # dense integer id, assigned in RaptorRouter.__init__
+        # Seconds a rider needs to get from the platform/entrance to actually
+        # board a vehicle here, or from alighting to fully exit. Mirrors AZ3's
+        # Neo4j `agency_nodes.rider_transit_time` (sourced from node_templates).
+        # Defaults to 0 for the GTFS-file loading path (no AZ3 templates there).
+        self.rider_transit_time_sec: int = rider_transit_time_sec
 
 
 class TransitTrip:
@@ -850,15 +857,20 @@ class RaptorRouter:
 
         # For each seed stop, find every route departure inside the window
         # and translate it back to an effective source departure time
-        # (subtract the walk leading to that stop).
+        # (subtract the walk leading to that stop AND the rider transit time
+        # needed to actually board once there — otherwise a candidate
+        # departure could be enumerated that the hot-loop boarding check in
+        # `_run_range_raptor` would then reject, silently losing journeys).
         for stop_id, walk in source_seeds.items():
+            stop = self.stops.get(stop_id)
+            access = walk + (stop.rider_transit_time_sec if stop is not None else 0)
             for rid in self.stop_to_routes.get(stop_id, ()):
                 pos = self.route_stop_index[rid][stop_id]
                 dep_list, _ = self.route_pos_trips[rid][pos]
-                lo = bisect_left(dep_list, win_start + walk)
-                hi = bisect_right(dep_list, win_end + walk)
+                lo = bisect_left(dep_list, win_start + access)
+                hi = bisect_right(dep_list, win_end + access)
                 for d in dep_list[lo:hi]:
-                    deps.add(d - walk)
+                    deps.add(d - access)
 
         ordered = sorted(deps, reverse=True)  # latest -> earliest (rRAPTOR sweep)
         if len(ordered) > CONFIG.MAX_DEPARTURES:
@@ -1058,13 +1070,40 @@ class RaptorRouter:
             for k in range(1, max_rounds + 1):
                 routes_to_scan: Dict[str, int] = {}
                 prev_arrival = arrival[k - 1]
+                prev_parent = parent[k - 1]
                 bt = best_target_arrival()
 
+                # Rider-transit-time-adjusted "ready to board" time per marked
+                # stop for this round. Round 1 = origin access (boarding
+                # stop's own rider transit time, once). Rounds >= 2 = a
+                # transfer: alighting stop's rider transit time (get off +
+                # out) + boarding stop's rider transit time (in + onto the
+                # next vehicle) — same stop on both sides if it was a direct,
+                # walk-free transfer. Mirrors AZ3's Neo4j `rider_transit_time`
+                # handling on origin boarding and transfer legs.
+                board_ready: Dict[int, float] = {}
                 for s_idx in marked:
                     if astar and bt < INF:
                         ca = prev_arrival[s_idx]
                         if ca + heuristic[s_idx] > bt:
                             continue
+
+                    raw_arr = prev_arrival[s_idx]
+                    if raw_arr < INF:
+                        board_rtt = stops[idx_to_sid[s_idx]].rider_transit_time_sec
+                        if k == 1:
+                            board_ready[s_idx] = raw_arr + board_rtt
+                        else:
+                            link = prev_parent.get(s_idx)
+                            if link is not None and link[3] == "walk" and link[0] != "__PIN__":
+                                alight_stop = stops.get(link[0])
+                                alight_rtt = alight_stop.rider_transit_time_sec if alight_stop is not None else 0
+                                board_ready[s_idx] = raw_arr + alight_rtt + board_rtt
+                            else:
+                                # Direct alight (no footpath) — same physical
+                                # stop is both the "from" and "to" side.
+                                board_ready[s_idx] = raw_arr + 2 * board_rtt
+
                     s_id = idx_to_sid[s_idx]
                     for rid in stop_to_routes.get(s_id, ()):
                         pos = route_stop_index[rid][s_id]
@@ -1107,7 +1146,7 @@ class RaptorRouter:
                         # board: catch an earlier trip from a prior round?
                         prev = prev_arrival[s_idx]
                         if prev < INF:
-                            min_dep = prev + (buffer if k > 1 else 0)
+                            min_dep = board_ready.get(s_idx, prev) + (buffer if k > 1 else 0)
                             dep_list, tid_list = pos_trips[pos]
                             i = bisect_left(dep_list, min_dep)
                             if i < len(dep_list):
@@ -1180,11 +1219,18 @@ class RaptorRouter:
                 for t_idx, walk in target_idx_to_walk.items():
                     arr = arr_k[t_idx]
                     if arr < INF:
+                        # Egress rider transit time: time to get off the
+                        # vehicle and out of the stop before the rider can
+                        # continue (walk to the pin, or be "arrived" for a
+                        # node-mode search). Applied on the LAST/final node,
+                        # mirroring the origin-side rider transit time.
+                        egress_rtt = stops[idx_to_sid[t_idx]].rider_transit_time_sec
                         raw.append({
-                            "arrival_time": arr + walk,  # pin-effective arrival
+                            "arrival_time": arr + egress_rtt + walk,  # pin-effective arrival
                             "stop_arrival": arr,
                             "target_stop_idx": t_idx,
                             "target_walk": walk,
+                            "target_egress_rtt": egress_rtt,
                             "num_transfers": k - 1,
                             "round": k,
                         })
@@ -1209,8 +1255,14 @@ class RaptorRouter:
                 # journey that leaves at 17:56 but only boards its first bus at
                 # 18:10 (after a 14 min walk) would be wrongly dropped by an
                 # 18:00 board-time cutoff. Arrival/end time is never checked.
-                access_walk = int(source_seeds.get(legs[0].get("from_stop_id"), 0))
-                eff_dep = first_dep - access_walk
+                # Rider transit time applies at the true boarding stop of the
+                # first TRANSIT leg (not necessarily legs[0], which can be a
+                # same-system-node footpath walk preceding the first ride).
+                first_transit_leg = next((leg for leg in legs if leg.get("type") == "transit"), legs[0])
+                access_walk = int(source_seeds.get(first_transit_leg.get("from_stop_id"), 0))
+                board_stop = stops.get(first_transit_leg.get("from_stop_id"))
+                access_rtt = board_stop.rider_transit_time_sec if board_stop is not None else 0
+                eff_dep = first_dep - access_walk - access_rtt
                 if not (win_start <= eff_dep <= win_end):
                     continue
                 sig = (first_dep, j["arrival_time"],
@@ -1224,6 +1276,8 @@ class RaptorRouter:
                     "stop_arrival": j["stop_arrival"],
                     "target_stop_id": tgt_sid,
                     "target_walk_seconds": j["target_walk"],
+                    "target_egress_rider_transit_seconds": j["target_egress_rtt"],
+                    "source_rider_transit_seconds": access_rtt,
                     "num_transfers": j["num_transfers"],
                     "legs": legs,
                 })

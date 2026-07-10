@@ -158,17 +158,25 @@ def load_all_data_from_db(
         t_step = _log_step("system nodes", t_step, count=len(system_nodes_out))
 
         # ── Stops (single SQL, no ORM) ───────────────────────────────────
+        # LEFT JOIN node_templates so every stop carries its rider transit
+        # time (minutes a rider needs to get from the platform/entrance to
+        # actually board, or from alighting to fully exit). Falls back to
+        # AZ3's "Default Node Template" value when a node has no template
+        # assigned — same semantics as graphSync.process.ts's Neo4j sync.
         stop_rows = session.execute(
             text(
                 """
-                SELECT id, agency_node_name, latitude, longitude,
-                       agency_account_id, system_parent_node_id
-                FROM agency_nodes
-                WHERE is_out_of_service = false
-                  AND latitude IS NOT NULL
-                  AND longitude IS NOT NULL
+                SELECT an.id, an.agency_node_name, an.latitude, an.longitude,
+                       an.agency_account_id, an.system_parent_node_id,
+                       COALESCE(nt.rider_transit_time, :default_rtt_min) AS rider_transit_time
+                FROM agency_nodes an
+                LEFT OUTER JOIN node_templates nt ON an.node_template_id = nt.node_template_id
+                WHERE an.is_out_of_service = false
+                  AND an.latitude IS NOT NULL
+                  AND an.longitude IS NOT NULL
                 """
-            )
+            ),
+            {"default_rtt_min": CONFIG.DEFAULT_RIDER_TRANSIT_TIME_MIN},
         ).mappings().all()
 
         system_members: Dict[str, List[str]] = defaultdict(list)
@@ -182,6 +190,7 @@ def load_all_data_from_db(
                 float(row["longitude"]),
                 row["agency_account_id"],
                 system_node_id=sn_id,
+                rider_transit_time_sec=int(row["rider_transit_time"] or 0) * 60,
             )
             if sn_id:
                 system_members[str(sn_id)].append(stop_key)

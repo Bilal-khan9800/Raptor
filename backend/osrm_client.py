@@ -129,7 +129,10 @@ class OSRMClient:
                 raise RuntimeError(f"OSRM no route: {data.get('code')}")
             r0 = data["routes"][0]
             geometry = list(r0["geometry"]["coordinates"])
-            if len(geometry) < 3:
+            # Walking legs can legitimately be two-point geometries; driving
+            # routes need richer polylines for carpool corridor matching.
+            min_pts = 2 if self.profile in ("walking", "foot") else 3
+            if len(geometry) < min_pts:
                 raise RuntimeError(f"OSRM returned degenerate geometry ({len(geometry)} pts)")
             payload = {
                 "ok": True,

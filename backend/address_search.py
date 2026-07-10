@@ -160,6 +160,29 @@ def build_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
 
 
 # --------------------------------------------------------------------------- #
+# Leg helpers — endpoint walks attach to the true board/alight stops, not
+# necessarily legs[0] / legs[-1] (those can be same-system-node footpaths).
+# --------------------------------------------------------------------------- #
+def _first_transit_board_stop_id(legs: List[dict]) -> Optional[str]:
+    for leg in legs:
+        if leg.get("type") == "transit":
+            return leg.get("from_stop_id")
+    return legs[0].get("from_stop_id") if legs else None
+
+
+def _last_transit_alight_stop_id(legs: List[dict]) -> Optional[str]:
+    for leg in reversed(legs):
+        if leg.get("type") == "transit":
+            return leg.get("to_stop_id")
+    return legs[-1].get("to_stop_id") if legs else None
+
+
+def _egress_stop_id(journey: dict, legs: List[dict]) -> Optional[str]:
+    """Stop the rider walks FROM to reach the destination pin."""
+    return journey.get("target_stop_id") or _last_transit_alight_stop_id(legs)
+
+
+# --------------------------------------------------------------------------- #
 # Accurate walking legs (OSRM)
 # --------------------------------------------------------------------------- #
 async def compute_walking_leg(
@@ -267,13 +290,19 @@ def simplify_journey_destination_egress(
             continue
 
         arr = int(leg.get("arrival_time", 0))
+        # The simplified journey now ends at an EARLIER stop than the
+        # original search target, so its egress rider transit time (get off
+        # + out) must be recomputed for THIS stop — the original journey's
+        # target_egress_rider_transit_seconds belongs to a different stop.
+        egress_rtt = int(getattr(stop, "rider_transit_time_sec", 0) or 0)
         simplified = dict(journey)
         simplified["legs"] = legs[: i + 1]
         simplified["num_transfers"] = max(0, transit_before - 1)
         simplified["target_stop_id"] = stop_id
         simplified["target_walk_seconds"] = walk_s
+        simplified["target_egress_rider_transit_seconds"] = egress_rtt
         simplified["stop_arrival"] = arr
-        simplified["arrival_time"] = arr + walk_s
+        simplified["arrival_time"] = arr + egress_rtt + walk_s
         simplified["egress_simplified"] = True
         print(
             f"[egress] simplified {transit_total}-leg journey -> "
@@ -354,28 +383,125 @@ def annotate_journey_walk_seconds(
     source_seeds: Dict[str, int],
     target_seeds: Dict[str, int],
 ) -> None:
-    """Fill source_walk_seconds / target_walk_seconds on each journey in place."""
+    """Fill source_walk_seconds / target_walk_seconds on each journey in place.
+
+    These are the STRAIGHT-LINE (haversine / WALK_SPEED_MPS) seed estimates
+    RAPTOR uses internally for search performance — good enough to decide
+    which stops are reachable, but they systematically UNDER-estimate real
+    walking time/distance on anything but a perfectly straight street grid.
+    `compute_accurate_endpoint_walks` below overwrites these with real OSRM
+    walking-route values for the legs actually shown to the rider.
+    """
     for journey in journeys:
         legs = journey.get("legs") or []
         if not legs:
             continue
-        first_stop = legs[0].get("from_stop_id")
-        if first_stop and first_stop in source_seeds:
-            journey["source_walk_seconds"] = int(source_seeds[first_stop])
+        board_stop = _first_transit_board_stop_id(legs)
+        if board_stop and board_stop in source_seeds:
+            journey["source_walk_seconds"] = int(source_seeds[board_stop])
         if "target_walk_seconds" not in journey:
-            last_stop = legs[-1].get("to_stop_id")
-            if last_stop and last_stop in target_seeds:
-                journey["target_walk_seconds"] = int(target_seeds[last_stop])
+            egress_stop = _egress_stop_id(journey, legs)
+            if egress_stop and egress_stop in target_seeds:
+                journey["target_walk_seconds"] = int(target_seeds[egress_stop])
 
 
-def postprocess_address_destination_journeys(
+async def compute_accurate_endpoint_walks(
+    journeys: List[dict],
+    src_ep: EndPoint,
+    dst_ep: EndPoint,
+    stops,
+    source_seeds: Optional[Dict[str, int]] = None,
+    target_seeds: Optional[Dict[str, int]] = None,
+) -> None:
+    """
+    Replace the straight-line source_walk_seconds / target_walk_seconds (set
+    by `annotate_journey_walk_seconds`) with the REAL OSRM walking-route
+    duration for the address-pin <-> boarding/alighting-stop legs, and add
+    the matching `source_walk_distance_m` / `target_walk_distance_m` fields
+    so callers (AZ3) don't have to re-derive distance from a crow-flies
+    speed assumption either.
+
+    The displayed duration is floored at the straight-line seed RAPTOR
+    actually used to decide boardability (real road distance is never
+    shorter than straight-line, so this floor should be a no-op in practice —
+    it's just a defensive guard, mirroring `/api/route-by-coords`'s
+    `walk_dur = max(osrm, seed)`, so the shown walk never implies the rider
+    had *less* time to reach the stop than the search assumed).
+
+    No-ops for node-mode endpoints (nothing to walk from a pin there) and
+    when OSRM is disabled/unreachable (`compute_walking_leg` already falls
+    back to haversine in that case, which is at least consistent with the
+    seconds it's replacing).
+
+    Batches by unique (pin, stop) pair — a query returning many journeys
+    that all board/alight at the same stop costs exactly one OSRM call per
+    side, same as the existing `/api/route-by-coords` polyline pass.
+    """
+    if not journeys or not (src_ep.is_coords or dst_ep.is_coords):
+        return
+    source_seeds = source_seeds or {}
+    target_seeds = target_seeds or {}
+
+    src_reqs: Dict[str, Tuple[float, float, float, float]] = {}
+    dst_reqs: Dict[str, Tuple[float, float, float, float]] = {}
+
+    for journey in journeys:
+        legs = journey.get("legs") or []
+        if not legs:
+            continue
+        if src_ep.is_coords:
+            board_stop_id = _first_transit_board_stop_id(legs)
+            stop = stops.get(board_stop_id) if board_stop_id else None
+            if stop is not None and board_stop_id not in src_reqs:
+                src_reqs[board_stop_id] = (src_ep.lat, src_ep.lon, stop.lat, stop.lon)
+        if dst_ep.is_coords:
+            egress_stop_id = _egress_stop_id(journey, legs)
+            stop = stops.get(egress_stop_id) if egress_stop_id else None
+            if stop is not None and egress_stop_id not in dst_reqs:
+                dst_reqs[egress_stop_id] = (stop.lat, stop.lon, dst_ep.lat, dst_ep.lon)
+
+    if not src_reqs and not dst_reqs:
+        return
+
+    src_keys = list(src_reqs.keys())
+    dst_keys = list(dst_reqs.keys())
+    specs = [src_reqs[k] for k in src_keys] + [dst_reqs[k] for k in dst_keys]
+    results = await compute_walking_legs_batch(specs)
+    src_results = dict(zip(src_keys, results[: len(src_keys)]))
+    dst_results = dict(zip(dst_keys, results[len(src_keys):]))
+
+    for journey in journeys:
+        legs = journey.get("legs") or []
+        if not legs:
+            continue
+        if src_ep.is_coords:
+            entry_stop_id = _first_transit_board_stop_id(legs)
+            res = src_results.get(entry_stop_id)
+            if res is not None:
+                seed = int(source_seeds.get(entry_stop_id, 0))
+                journey["source_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
+                journey["source_walk_distance_m"] = float(res["distance_m"])
+                journey["source_walk_source"] = res.get("source", "osrm")
+        if dst_ep.is_coords:
+            exit_stop_id = _egress_stop_id(journey, legs)
+            res = dst_results.get(exit_stop_id)
+            if res is not None:
+                seed = int(target_seeds.get(exit_stop_id, 0))
+                journey["target_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
+                journey["target_walk_distance_m"] = float(res["distance_m"])
+                journey["target_walk_source"] = res.get("source", "osrm")
+
+
+async def postprocess_address_destination_journeys(
     result: dict,
+    src_ep: EndPoint,
     dst_ep: EndPoint,
     source_seeds: Dict[str, int],
     target_seeds: Dict[str, int],
     stops,
 ) -> dict:
-    """Simplify egress walks, prefer fewer transfers, re-annotate walk seconds."""
+    """Simplify egress walks, prefer fewer transfers, re-annotate walk seconds
+    (straight-line first, then real OSRM for the address-pin legs)."""
     journeys = result.get("journeys") or []
     if dst_ep.kind == "coords":
         before = len(journeys)
@@ -388,5 +514,8 @@ def postprocess_address_destination_journeys(
             print(f"[egress] journeys {before} -> {after} after simplification")
 
     annotate_journey_walk_seconds(journeys, source_seeds, target_seeds)
+    await compute_accurate_endpoint_walks(
+        journeys, src_ep, dst_ep, stops, source_seeds, target_seeds
+    )
     result["journeys"] = journeys
     return result

@@ -203,6 +203,16 @@ class Config:
     MAX_ROUNDS: int = _get_int("RAPTOR_MAX_ROUNDS", 22)          # upper bound on RAPTOR rounds
     TRANSFER_BUFFER_SEC: int = _get_int("RAPTOR_TRANSFER_BUFFER_SEC", 120)
 
+    # ----- Rider transit time (per-stop access/egress buffer) ------------- #
+    # Minutes a rider needs to get from the platform/entrance to actually
+    # board a vehicle at a stop, or from alighting to fully exit it. Sourced
+    # per-stop from AZ3's `node_templates.rider_transit_time` (joined via
+    # `agency_nodes.node_template_id`). This is the SQL fallback used only
+    # when a stop has no matching node_template row — mirrors node_templates'
+    # own "Default Node Template" (5 minutes), so behaviour stays identical
+    # to AZ3's Neo4j graph search even for nodes missing a template.
+    DEFAULT_RIDER_TRANSIT_TIME_MIN: int = _get_int("RAPTOR_DEFAULT_RIDER_TRANSIT_TIME_MIN", 5)
+
     # Per-departure round termination: as soon as ANY journey to ANY target
     # seed is found at round k, skip rounds k+1..MAX_ROUNDS for that departure.
     # The user explicitly prefers fewer-transfer journeys even if a deeper
