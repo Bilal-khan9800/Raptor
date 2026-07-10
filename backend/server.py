@@ -33,6 +33,7 @@ from osrm_client import close_all as close_osrm
 from address_search import (
     EndPoint,
     build_seeds,
+    build_node_fallback_seeds,
     compute_walking_legs_batch,
     postprocess_address_destination_journeys,
     _first_transit_board_stop_id,
@@ -294,10 +295,26 @@ async def _batch_walk_geometries(specs: dict) -> dict:
     return {k: r for k, r in zip(keys, results)}
 
 
+def _needs_access_walk(ep: EndPoint, actual_stop_id: Optional[str]) -> bool:
+    """
+    True when a walk leg is needed between an endpoint's own anchor point
+    (address pin, or the originally picked node) and the stop a journey
+    actually starts/ends at.
+
+    * coords endpoint: always true (a pin is never "the same as" a stop).
+    * stop endpoint: only true when the journey's actual entry/exit stop
+      differs from the one the user picked - i.e. node-fallback kicked in.
+    """
+    if ep.is_coords:
+        return True
+    return ep.kind == "stop" and actual_stop_id is not None and actual_stop_id != ep.stop_id
+
+
 def _collect_journey_walk_specs(journeys, src, dst, src_lat, src_lon, dst_lat, dst_lon):
     """
     Gather every unique walk leg that needs an OSRM polyline:
-      * address pin -> first stop / last stop -> address pin
+      * address pin / picked-node anchor -> actual entry stop
+      * actual exit stop -> address pin / picked-node anchor
       * inter-stop transfer walks inside RAPTOR legs
     Returns (walk_specs dict, journey_meta list).
     """
@@ -313,9 +330,9 @@ def _collect_journey_walk_specs(journeys, src, dst, src_lat, src_lon, dst_lat, d
         entry_key = exit_key = None
         leg_keys: list = []
 
-        if src.is_coords:
-            entry_stop_id = _first_transit_board_stop_id(legs)
-            entry_stop = stops_cache.get(entry_stop_id) if entry_stop_id else None
+        entry_stop_id = _first_transit_board_stop_id(legs)
+        if entry_stop_id and _needs_access_walk(src, entry_stop_id):
+            entry_stop = stops_cache.get(entry_stop_id)
             if entry_stop:
                 entry_key = ("src", entry_stop_id)
                 walk_specs.setdefault(
@@ -323,9 +340,9 @@ def _collect_journey_walk_specs(journeys, src, dst, src_lat, src_lon, dst_lat, d
                     (src_lat, src_lon, entry_stop.lat, entry_stop.lon),
                 )
 
-        if dst.is_coords:
-            exit_stop_id = _egress_stop_id(journey, legs)
-            exit_stop = stops_cache.get(exit_stop_id) if exit_stop_id else None
+        exit_stop_id = _egress_stop_id(journey, legs)
+        if exit_stop_id and _needs_access_walk(dst, exit_stop_id):
+            exit_stop = stops_cache.get(exit_stop_id)
             if exit_stop:
                 exit_key = ("dst", exit_stop_id)
                 walk_specs.setdefault(
@@ -390,13 +407,20 @@ def _build_address_walk_step(
     to_address: bool = False,
     from_stop_id: Optional[str] = None,
     to_stop_id: Optional[str] = None,
+    leg_kind: str = "address",
 ) -> dict:
     """
-    Build a Step-shaped dict for the walking leg between the user-pinned
-    address and the first/last transit stop. Mirrors `_build_step` so the
-    frontend can render it without special-casing.
+    Build a Step-shaped dict for an access/egress walk leg: either between
+    the user-pinned address and the first/last transit stop (leg_kind
+    "address"), or between a picked node and the nearby stop the search
+    actually used after node-mode fallback (leg_kind "node_fallback").
+    Mirrors `_build_step` so the frontend can render it without special-casing.
     """
-    arrival_time_seconds = int(departure_time_seconds + (walk_info["duration_s"] or 0))
+    duration_s = walk_info["duration_s"] or 0
+    arrival_time_seconds = int(departure_time_seconds + duration_s)
+    ondemand = bool(
+        CONFIG.ONDEMAND_RIDE_ENABLED and duration_s >= CONFIG.ONDEMAND_WALK_THRESHOLD_SEC
+    )
     return {
         "FromStop": from_label,
         "FromStopId": from_stop_id or "__ADDRESS__",
@@ -411,9 +435,11 @@ def _build_address_walk_step(
         "Shape": walk_info.get("shape") or [[from_lat, from_lon], [to_lat, to_lon]],
         "WalkSource": walk_info.get("source", "osrm"),
         "WalkDistanceMeters": float(walk_info.get("distance_m", 0.0)),
-        "IsAddressLeg": True,
+        "IsAddressLeg": leg_kind == "address",
+        "IsNodeFallbackLeg": leg_kind == "node_fallback",
         "FromAddress": bool(from_address),
         "ToAddress": bool(to_address),
+        "OnDemandRecommended": ondemand,
     }
 
 
@@ -525,6 +551,12 @@ async def get_status():
         "nearest_stops_tiers_m": CONFIG.nearest_stops_tiers(),
         "address_access_walk_max_m": CONFIG.ADDRESS_ACCESS_WALK_MAX_M,
         "address_access_max_seeds": CONFIG.ADDRESS_ACCESS_MAX_SEEDS,
+        "node_fallback_enabled": CONFIG.NODE_FALLBACK_ENABLED,
+        "node_fallback_k": CONFIG.NODE_FALLBACK_K,
+        "node_fallback_walk_max_m": CONFIG.NODE_FALLBACK_WALK_MAX_M,
+        "node_fallback_max_seeds": CONFIG.NODE_FALLBACK_MAX_SEEDS,
+        "ondemand_ride_enabled": CONFIG.ONDEMAND_RIDE_ENABLED,
+        "ondemand_walk_threshold_sec": CONFIG.ONDEMAND_WALK_THRESHOLD_SEC,
         "transfer_preference_buffer_sec": CONFIG.TRANSFER_PREFERENCE_BUFFER_SEC,
         "early_stop_first_journey": CONFIG.EARLY_STOP_FIRST_JOURNEY,
         "early_stop_extra_rounds": CONFIG.EARLY_STOP_EXTRA_ROUNDS,
@@ -1014,13 +1046,15 @@ async def _run_query_raw(
     # AZ3 graph search and RAPTOR search the exact same time range. If the caller
     # omits it, window_before/after stay None and query_by_coords falls back to
     # the server env window (original behaviour preserved for other callers).
-    result = await asyncio.to_thread(
-        router_instance.query_by_coords,
-        source_seeds,
-        target_seeds,
-        dep_seconds,
-        window_before_sec,
-        window_after_sec,
+    #
+    # The seed dicts built above are re-derived (and, on zero acceptable
+    # journeys, expanded to nearby stops) inside _search_with_node_fallback -
+    # diagnostics.source/target still report the originally-selected node/pin
+    # (built from src/dst directly, above), independent of any fallback.
+    result, source_seeds, target_seeds, fallback_used = await _search_with_node_fallback(
+        src, dst, k=nearest_k, max_radius_m=nearest_radius_m,
+        dep_seconds=dep_seconds,
+        window_before_sec=window_before_sec, window_after_sec=window_after_sec,
     )
 
     result = await postprocess_address_destination_journeys(
@@ -1030,9 +1064,14 @@ async def _run_query_raw(
     journey_count = len(result.get("journeys", [])) if isinstance(result, dict) else 0
     print(
         f"[query-raw] source={diagnostics['source']} target={diagnostics['target']} "
-        f"earliest_dep={earliest_dep} -> {journey_count} journeys"
+        f"earliest_dep={earliest_dep} -> {journey_count} journeys "
+        f"node_fallback_used={fallback_used}"
     )
-    result["diagnostics"] = {**diagnostics, "journey_count": journey_count}
+    result["diagnostics"] = {
+        **diagnostics,
+        "journey_count": journey_count,
+        "node_fallback_used": fallback_used,
+    }
     return result
 
 
@@ -1085,6 +1124,69 @@ def _endpoint_pin_coords(ep: EndPoint) -> Tuple[float, float, str]:
     return (ep.lat, ep.lon, ep.address or f"{ep.lat:.5f}, {ep.lon:.5f}")
 
 
+async def _search_with_node_fallback(
+    src: EndPoint, dst: EndPoint, *,
+    k: Optional[int], max_radius_m: Optional[float],
+    dep_seconds: Optional[int],
+    window_before_sec: Optional[int] = None,
+    window_after_sec: Optional[int] = None,
+):
+    """
+    Run the primary RAPTOR search (picked node seeded alone at walk-cost 0,
+    address pins seeded at their normal K-nearest set). If that yields zero
+    acceptable journeys and at least one side is a picked node, expand the
+    node side(s) to nearby stops (mirroring address mode's K-NN + route-
+    coverage technique, anchored at the node's own coordinates) and retry
+    once.
+
+    Covers all four origin/destination combinations:
+      * addr<->addr: fallback condition never fires (no stop-kind side);
+        behaviour is unchanged.
+      * node<->node: either/both sides can fall back.
+      * addr<->node / node<->addr: only the node side is expanded; the
+        address side's seeds (already maximally expanded on the primary
+        attempt) are reused unchanged rather than recomputed.
+
+    Returns (result, source_seeds, target_seeds, fallback_used) where
+    fallback_used is {"source": bool, "target": bool}.
+    """
+    source_seeds = build_seeds(src, router_instance, k=k, max_radius_m=max_radius_m)
+    target_seeds = build_seeds(dst, router_instance, k=k, max_radius_m=max_radius_m)
+
+    result = await asyncio.to_thread(
+        router_instance.query_by_coords,
+        source_seeds, target_seeds, dep_seconds,
+        window_before_sec, window_after_sec,
+    )
+    acceptable = [j for j in result.get("journeys", []) if _journey_is_acceptable(j["legs"])]
+    fallback_used = {"source": False, "target": False}
+
+    if not acceptable and CONFIG.NODE_FALLBACK_ENABLED and (src.kind == "stop" or dst.kind == "stop"):
+        fb_source_seeds = (
+            build_node_fallback_seeds(src, router_instance) if src.kind == "stop" else source_seeds
+        )
+        fb_target_seeds = (
+            build_node_fallback_seeds(dst, router_instance) if dst.kind == "stop" else target_seeds
+        )
+        fb_result = await asyncio.to_thread(
+            router_instance.query_by_coords,
+            fb_source_seeds, fb_target_seeds, dep_seconds,
+            window_before_sec, window_after_sec,
+        )
+        fb_acceptable = [j for j in fb_result.get("journeys", []) if _journey_is_acceptable(j["legs"])]
+        if fb_acceptable:
+            print(
+                f"[node-fallback] primary seeds produced 0 journeys, "
+                f"fallback produced {len(fb_acceptable)} "
+                f"(src={src.kind}:{src.stop_id or ''} dst={dst.kind}:{dst.stop_id or ''})"
+            )
+            result = fb_result
+            source_seeds, target_seeds = fb_source_seeds, fb_target_seeds
+            fallback_used = {"source": src.kind == "stop", "target": dst.kind == "stop"}
+
+    return result, source_seeds, target_seeds, fallback_used
+
+
 @app.post("/api/route-by-coords")
 async def route_by_coords(body: RouteByCoordsBody):
     if not router_instance:
@@ -1100,7 +1202,8 @@ async def route_by_coords(body: RouteByCoordsBody):
         return JSONResponse({"error": "Source and destination are the same stop"},
                             status_code=400)
 
-    # Build per-endpoint seed dicts (single stop or K nearest stops).
+    # Build per-endpoint seed dicts (single stop or K nearest stops), with an
+    # automatic fallback to nearby stops when a picked node has no service.
     try:
         source_seeds = build_seeds(src, router_instance,
                                    k=body.nearest_k, max_radius_m=body.nearest_radius_m)
@@ -1122,9 +1225,9 @@ async def route_by_coords(body: RouteByCoordsBody):
 
     dep_seconds = _parse_hms(body.earliest_dep) if body.earliest_dep else None
 
-    result = await asyncio.to_thread(
-        router_instance.query_by_coords,
-        source_seeds, target_seeds, dep_seconds,
+    result, source_seeds, target_seeds, fallback_used = await _search_with_node_fallback(
+        src, dst, k=body.nearest_k, max_radius_m=body.nearest_radius_m,
+        dep_seconds=dep_seconds,
     )
 
     result = await postprocess_address_destination_journeys(
@@ -1161,7 +1264,8 @@ async def route_by_coords(body: RouteByCoordsBody):
         entry_key = meta["entry_key"]
         exit_key = meta["exit_key"]
 
-        # Prepend the walk from the source-address pin to the first stop.
+        # Prepend the walk from the source anchor (address pin, or the
+        # originally picked node when fallback kicked in) to the first stop.
         if entry_key and entry_key in walk_results:
             entry_stop_id = entry_key[1]
             entry_stop = stops_cache.get(entry_stop_id)
@@ -1174,16 +1278,20 @@ async def route_by_coords(body: RouteByCoordsBody):
                 walk_dur = max(int(walk_info["duration_s"]), seed_walk)
                 walk_start_sec = first_dep_sec - walk_dur
                 walk_info_display = {**walk_info, "duration_s": float(walk_dur)}
+                src_leg_kind = "address" if src.is_coords else "node_fallback"
                 steps.insert(0, _build_address_walk_step(
                     from_label=src_label, from_lat=src_lat, from_lon=src_lon,
                     to_label=entry_stop.name, to_lat=entry_stop.lat, to_lon=entry_stop.lon,
                     departure_time_seconds=walk_start_sec,
                     walk_info=walk_info_display,
-                    from_address=True, to_address=False,
+                    from_address=src.is_coords, to_address=False,
+                    from_stop_id=src.stop_id if src.kind == "stop" else None,
                     to_stop_id=entry_stop_id,
+                    leg_kind=src_leg_kind,
                 ))
 
-        # Append the walk from the last stop to the destination-address pin.
+        # Append the walk from the last stop to the destination anchor
+        # (address pin, or the originally picked node when fallback kicked in).
         if exit_key and exit_key in walk_results:
             exit_stop_id = exit_key[1]
             exit_stop = stops_cache.get(exit_stop_id)
@@ -1194,13 +1302,16 @@ async def route_by_coords(body: RouteByCoordsBody):
                 seed_walk = int(target_seeds.get(exit_stop_id, walk_info["duration_s"]))
                 walk_dur = max(int(walk_info["duration_s"]), seed_walk)
                 walk_info_display = {**walk_info, "duration_s": float(walk_dur)}
+                dst_leg_kind = "address" if dst.is_coords else "node_fallback"
                 steps.append(_build_address_walk_step(
                     from_label=exit_stop.name, from_lat=exit_stop.lat, from_lon=exit_stop.lon,
                     to_label=dst_label, to_lat=dst_lat, to_lon=dst_lon,
                     departure_time_seconds=last_arr_sec,
                     walk_info=walk_info_display,
-                    from_address=False, to_address=True,
+                    from_address=False, to_address=dst.is_coords,
                     from_stop_id=exit_stop_id,
+                    to_stop_id=dst.stop_id if dst.kind == "stop" else None,
+                    leg_kind=dst_leg_kind,
                 ))
 
         formatted.append(steps)
@@ -1220,6 +1331,7 @@ async def route_by_coords(body: RouteByCoordsBody):
             "lon": dst_lon,
             "stop_id": dst.stop_id,
         },
+        "node_fallback_used": fallback_used,
         "journeys": _finalize_journeys(formatted),
     }
 
@@ -1335,6 +1447,56 @@ async def cancel_carpool(ride_id: str):
         return JSONResponse({"error": "Ride not found"}, status_code=404)
     await sio.emit("carpool_ride_removed", {"ride_id": ride_id})
     return {"status": "cancelled", "ride_id": ride_id}
+
+
+class CarpoolExternalUpsertBody(BaseModel):
+    """
+    Payload for an AZ3-computed flex route/trip: AZ3 already built the stop
+    sequence and timetable (no OSRM call needed here). `external_id` should be
+    AZ3's own route/trip id so re-sends (e.g. after a Raptor memory sync) are
+    idempotent upserts rather than duplicate rides.
+    """
+    external_id: str
+    route_name: str
+    stop_ids: List[str]
+    departure_times: List[int]
+    arrival_times: List[int]
+    seats: int | None = None
+    shape_coords: List[Tuple[float, float]] | None = None
+
+
+@app.post("/api/carpool/external")
+async def upsert_external_carpool(body: CarpoolExternalUpsertBody):
+    """AZ3 calls this right after creating (or re-syncing) a flex route."""
+    if not carpool_service or not router_instance:
+        return JSONResponse({"error": "Carpool service not ready"}, status_code=503)
+    try:
+        ride = await carpool_service.register_external_ride(
+            external_id=body.external_id,
+            route_name=body.route_name,
+            stop_ids=body.stop_ids,
+            departure_times=body.departure_times,
+            arrival_times=body.arrival_times,
+            seats=body.seats,
+            shape_coords=body.shape_coords,
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    public = ride.to_public(stops_cache)
+    await sio.emit("carpool_ride_added", {"ride_id": ride.ride_id})
+    return public
+
+
+@app.delete("/api/carpool/external/{external_id}")
+async def cancel_external_carpool(external_id: str):
+    """AZ3 calls this when a flex route expires or is cancelled."""
+    if not carpool_service:
+        return JSONResponse({"error": "Carpool service not ready"}, status_code=503)
+    ok = await carpool_service.cancel_external_ride(external_id)
+    if not ok:
+        return JSONResponse({"error": "Ride not found"}, status_code=404)
+    await sio.emit("carpool_ride_removed", {"external_id": external_id})
+    return {"status": "cancelled", "external_id": external_id}
 
 
 class SeatUpdate(BaseModel):

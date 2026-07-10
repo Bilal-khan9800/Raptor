@@ -242,6 +242,15 @@ class Config:
     # Reject journeys containing a single walking leg longer than this.
     MAX_WALK_LEG_SEC: int = _get_int("RAPTOR_MAX_WALK_LEG_SEC", 900)
 
+    # ----- On-demand ride recommendation ---------------------------------- #
+    # Mirrors AZ3's graph-search behaviour: when an access/egress walk leg
+    # (address-pin walk OR node-fallback walk, see NODE_FALLBACK_* below)
+    # exceeds this duration, the leg is flagged so the caller (AZ3 / the
+    # frontend) can offer an on-demand ride instead of / alongside walking.
+    # Purely additive metadata - no journey is dropped, no ride is fabricated.
+    ONDEMAND_RIDE_ENABLED: bool = _get_bool("RAPTOR_ONDEMAND_RIDE_ENABLED", True)
+    ONDEMAND_WALK_THRESHOLD_SEC: int = _get_int("RAPTOR_ONDEMAND_WALK_THRESHOLD_SEC", 900)
+
     # ----- Address / coordinate-based queries ---------------------------- #
     # When the user pins an address, RAPTOR seeds at the K nearest stops
     # within NEAREST_STOPS_MAX_RADIUS_M and (later) walks the road network
@@ -285,6 +294,18 @@ class Config:
     # polyline / duration between the pin and entry/exit stops. Falls back to
     # straight-line + WALK_SPEED_MPS otherwise.
     ADDRESS_OSRM_WALK_ENABLED: bool = _get_bool("RAPTOR_ADDRESS_OSRM_WALK_ENABLED", True)
+
+    # ----- Node-mode fallback (nearby-node search) ------------------------ #
+    # NODE mode normally seeds only the picked stop (see build_seeds()). If
+    # that yields zero usable journeys, fall back to the same K-nearest +
+    # route-coverage technique address mode uses, anchored at the picked
+    # stop's own coordinates instead of a pin. Kept deliberately tighter than
+    # ADDRESS_ACCESS_WALK_MAX_M - the user picked this exact node, so a
+    # fallback should stay genuinely "nearby", not jump miles away.
+    NODE_FALLBACK_ENABLED: bool = _get_bool("RAPTOR_NODE_FALLBACK_ENABLED", True)
+    NODE_FALLBACK_K: int = _get_int("RAPTOR_NODE_FALLBACK_K", 8)
+    NODE_FALLBACK_WALK_MAX_M: float = _get_float("RAPTOR_NODE_FALLBACK_WALK_MAX_M", 3218.7)  # ~2 mi
+    NODE_FALLBACK_MAX_SEEDS: int = _get_int("RAPTOR_NODE_FALLBACK_MAX_SEEDS", 20)
 
     @classmethod
     def nearest_stops_tiers(cls) -> list:

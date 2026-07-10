@@ -61,6 +61,11 @@ class CarpoolRide:
     shape_coords: List[Tuple[float, float]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     status: str = "active"  # 'active' | 'cancelled' | 'full'
+    # Set when the ride was registered by an external system (e.g. AZ3 flex
+    # routes) instead of built here from origin/destination. Used to make
+    # upsert/delete idempotent from the caller's own primary key.
+    external_id: Optional[str] = None
+    source: str = "raptor"  # 'raptor' | 'external'
 
     def to_public(self, stops_cache) -> dict:
         def fmt(s):
@@ -234,6 +239,8 @@ class CarpoolService:
         self.router = router
         self.persist_path = persist_path or CONFIG.CARPOOL_PERSIST_PATH
         self.rides: dict[str, CarpoolRide] = {}
+        # external_id (e.g. AZ3 flex route id) -> ride_id, for idempotent upsert/delete.
+        self._external_index: dict[str, str] = {}
         self._lock = asyncio.Lock()
 
     async def _refresh_road_geometry(self, ride: CarpoolRide, stops_cache) -> bool:
@@ -269,6 +276,7 @@ class CarpoolService:
                 if ride.status == "active":
                     self.router.remove_ride(ride.route_id)
             self.rides.clear()
+            self._external_index.clear()
             try:
                 path = Path(self.persist_path)
                 if path.is_file():
@@ -307,8 +315,10 @@ class CarpoolService:
                     shape_coords=ride.shape_coords,
                 )
                 self.rides[ride.ride_id] = ride
+                if ride.external_id:
+                    self._external_index[ride.external_id] = ride.ride_id
                 loaded += 1
-                if stops_cache:
+                if stops_cache and ride.source != "external":
                     if await self._refresh_road_geometry(ride, stops_cache):
                         self._persist()
             except Exception as exc:
@@ -498,6 +508,104 @@ class CarpoolService:
             self.rides[ride_id] = ride
             self._persist()
         return ride
+
+    async def register_external_ride(
+        self,
+        external_id: str,
+        route_name: str,
+        stop_ids: List[str],
+        departure_times: List[int],
+        arrival_times: List[int],
+        seats: Optional[int] = None,
+        shape_coords: Optional[List[Tuple[float, float]]] = None,
+    ) -> CarpoolRide:
+        """
+        Register/replace a ride whose stops and timetable were already computed
+        by an external system (AZ3 flex routes). Unlike `offer_ride`, no OSRM
+        call or corridor detection happens here — the caller supplies the full
+        stop sequence and timetable. Upsert is keyed on `external_id`, so
+        calling this again for the same flex route (e.g. after Raptor's memory
+        sync wiped in-memory state) safely replaces the old registration.
+        """
+        if not CONFIG.CARPOOL_ENABLED:
+            raise ValueError("Carpool feature disabled")
+        if not external_id:
+            raise ValueError("external_id is required")
+        if len(stop_ids) < 2:
+            raise ValueError("Need at least 2 stops")
+        if not (len(stop_ids) == len(departure_times) == len(arrival_times)):
+            raise ValueError("stop_ids/departure_times/arrival_times length mismatch")
+
+        stops_cache = self.router.stops
+        for sid in stop_ids:
+            if sid not in stops_cache:
+                raise ValueError(f"Unknown stop id: {sid}")
+
+        seats = seats if seats is not None else CONFIG.CARPOOL_DEFAULT_SEATS
+        coords = list(shape_coords or [])
+
+        async with self._lock:
+            existing_ride_id = self._external_index.get(external_id)
+            if existing_ride_id is not None:
+                old = self.rides.get(existing_ride_id)
+                if old is not None and old.status == "active":
+                    self.router.remove_ride(old.route_id)
+                self.rides.pop(existing_ride_id, None)
+
+            ride_id = f"ext-{external_id}"
+            route_id = f"CARPOOL:{ride_id}:p0"
+            trip_id = f"CARPOOL:{ride_id}:t0"
+            shape_id = f"CARPOOL:{ride_id}"
+
+            self.router.add_ride(
+                route_id=route_id,
+                trip_id=trip_id,
+                stop_ids=stop_ids,
+                departure_times=departure_times,
+                arrival_times=arrival_times,
+                route_name=route_name,
+                agency_id="CARPOOL",
+                shape_id=shape_id,
+                shape_coords=coords,
+            )
+            ride = CarpoolRide(
+                ride_id=ride_id,
+                route_id=route_id,
+                trip_id=trip_id,
+                route_name=route_name,
+                origin_stop_id=stop_ids[0],
+                destination_stop_id=stop_ids[-1],
+                stop_ids=list(stop_ids),
+                departure_times=list(departure_times),
+                arrival_times=list(arrival_times),
+                total_seats=seats,
+                available_seats=seats,
+                shape_id=shape_id,
+                shape_coords=coords,
+                external_id=external_id,
+                source="external",
+            )
+            self.rides[ride_id] = ride
+            self._external_index[external_id] = ride_id
+            self._persist()
+            return ride
+
+    async def cancel_external_ride(self, external_id: str) -> bool:
+        """Remove a previously-registered external ride by the caller's own id."""
+        async with self._lock:
+            ride_id = self._external_index.get(external_id)
+            if ride_id is None:
+                return False
+            ride = self.rides.get(ride_id)
+            if ride is None:
+                self._external_index.pop(external_id, None)
+                return False
+            if ride.status == "active":
+                self.router.remove_ride(ride.route_id)
+            ride.status = "cancelled"
+            self._external_index.pop(external_id, None)
+            self._persist()
+            return True
 
     async def update_seats(self, ride_id: str, delta: int) -> Optional[CarpoolRide]:
         """

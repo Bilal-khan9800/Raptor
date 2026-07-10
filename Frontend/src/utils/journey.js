@@ -39,12 +39,13 @@ export function buildRouteGeoJSON(journey) {
       coordinates = step.Shape.map((pt) => [pt[1], pt[0]]);
     }
     const isCarpool = step.Mode === 'carpool' || step.AgencyId === 'CARPOOL';
+    const isAccessWalk = Boolean(step.IsAddressLeg || step.IsNodeFallbackLeg);
     return {
       type: 'Feature',
       geometry: { type: 'LineString', coordinates },
       properties: {
-        isWalk: !step.RouteId && !step.IsAddressLeg,
-        isAddressWalk: Boolean(step.IsAddressLeg),
+        isWalk: !step.RouteId && !isAccessWalk,
+        isAddressWalk: isAccessWalk,
         isCarpool,
       },
     };

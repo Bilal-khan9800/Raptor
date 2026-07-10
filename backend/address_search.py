@@ -78,6 +78,61 @@ class EndPoint:
 # --------------------------------------------------------------------------- #
 # Seed building
 # --------------------------------------------------------------------------- #
+def _expand_seeds_from_point(
+    router, lat: float, lon: float, k: int, max_radius_m: float, cap: int,
+    *, log_label: str = "point",
+) -> Dict[str, int]:
+    """
+    Shared K-NN + route-coverage seed expansion, anchored at an arbitrary
+    (lat, lon). Used both for address pins (build_seeds) and for the
+    node-mode fallback (build_node_fallback_seeds), which anchors at the
+    picked stop's own coordinates instead of a pin's.
+
+    Two complementary seed sets, merged and capped:
+      1. **K nearest stops** — local access, small walk seconds. Feeds
+         the common case where the anchor is next to a stop.
+      2. **Route-coverage set** — the CLOSEST stop of every distinct
+         route within ``max_radius_m``. Guarantees that a direct ride
+         starting from a farther stop is not missed just because K
+         nearest exhausted on a dense cluster serving only 1-2 routes.
+
+    Total seed count is capped at ``cap`` — the closest entries win.
+    """
+    tiers = [t for t in CONFIG.nearest_stops_tiers() if t <= max_radius_m]
+    if not tiers or tiers[-1] < max_radius_m:
+        tiers.append(max_radius_m)
+
+    nearest = router.nearest_stops_progressive(lat, lon, k, tiers)
+    if not nearest and tiers:
+        nearest = router.nearest_stops(lat, lon, k, tiers[-1])
+
+    coverage = router.stops_covering_routes_within(lat, lon, max_radius_m)
+
+    seeds: Dict[str, int] = {}
+    for sid, _d_m, walk_s in nearest:
+        seeds[sid] = min(seeds.get(sid, walk_s), walk_s)
+    added_from_coverage = 0
+    for sid, _d_m, walk_s in coverage:
+        if sid in seeds:
+            continue
+        seeds[sid] = walk_s
+        added_from_coverage += 1
+
+    cap = max(1, int(cap))
+    if len(seeds) > cap:
+        # Keep the closest cap entries (smallest walk_seconds wins).
+        trimmed = sorted(seeds.items(), key=lambda kv: kv[1])[:cap]
+        seeds = dict(trimmed)
+
+    print(
+        f"[seeds] {log_label} ({lat:.5f},{lon:.5f}) "
+        f"nearest={len(nearest)} route_coverage_added={added_from_coverage} "
+        f"total_seeds={len(seeds)} radius_m={int(max_radius_m)}"
+    )
+
+    return seeds
+
+
 def build_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
                 max_radius_m: Optional[float] = None) -> Dict[str, int]:
     """
@@ -88,20 +143,12 @@ def build_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
         RAPTOR engine then relaxes footpaths, which are built exclusively
         from same-system-node membership, so the search naturally walks
         between agency nodes that share a system node without any long
-        cross-system walks.
+        cross-system walks. If this yields no usable journey, the caller
+        falls back to ``build_node_fallback_seeds()`` below.
 
     * ADDRESS mode (coords endpoint):
-        Two complementary seed sets, merged and capped:
-          1. **K nearest stops** — local access, small walk seconds. Feeds
-             the common case where the pin is next to a stop.
-          2. **Route-coverage set** — the CLOSEST stop of every distinct
-             route within ``ADDRESS_ACCESS_WALK_MAX_M`` (5 miles by
-             default). Guarantees that a direct ride starting from a
-             farther stop is not missed just because K nearest exhausted
-             on a dense cluster serving only 1-2 routes.
-
-        Total seed count is capped at ``ADDRESS_ACCESS_MAX_SEEDS`` (60 by
-        default) — the closest entries win.
+        K nearest stops + route-coverage stops via ``_expand_seeds_from_point``,
+        capped at ``ADDRESS_ACCESS_MAX_SEEDS`` (60 by default).
 
     The straight-line walk seconds are sufficient for the engine — accurate
     OSRM walking is only computed for the chosen entry/exit stops in the
@@ -118,43 +165,44 @@ def build_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
     effective_max = max_radius_m if (max_radius_m is not None and max_radius_m > 0) else address_cap
     effective_max = min(float(effective_max), address_cap)
 
-    tiers = [t for t in CONFIG.nearest_stops_tiers() if t <= effective_max]
-    if not tiers or tiers[-1] < effective_max:
-        tiers.append(effective_max)
-
-    nearest = router.nearest_stops_progressive(endpoint.lat, endpoint.lon, k, tiers)
-    if not nearest and tiers:
-        nearest = router.nearest_stops(endpoint.lat, endpoint.lon, k, tiers[-1])
-
-    # Route-coverage seeds: closest stop of every distinct route within
-    # ADDRESS_ACCESS_WALK_MAX_M. This is what makes "walk 5 miles to catch
-    # a direct ride" actually work — without it the K-nearest set can miss
-    # every stop of a distant route.
-    coverage = router.stops_covering_routes_within(
-        endpoint.lat, endpoint.lon, effective_max
+    return _expand_seeds_from_point(
+        router, endpoint.lat, endpoint.lon, k, effective_max,
+        CONFIG.ADDRESS_ACCESS_MAX_SEEDS, log_label="address pin",
     )
 
-    seeds: Dict[str, int] = {}
-    for sid, _d_m, walk_s in nearest:
-        seeds[sid] = min(seeds.get(sid, walk_s), walk_s)
-    added_from_coverage = 0
-    for sid, _d_m, walk_s in coverage:
-        if sid in seeds:
-            continue
-        seeds[sid] = walk_s
-        added_from_coverage += 1
 
-    cap = max(1, int(CONFIG.ADDRESS_ACCESS_MAX_SEEDS))
+def build_node_fallback_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
+                              max_radius_m: Optional[float] = None) -> Dict[str, int]:
+    """
+    Fallback seed set for a NODE endpoint whose primary ``{stop_id: 0}`` seed
+    produced zero usable journeys. Mirrors the address-mode K-NN +
+    route-coverage expansion, anchored at the picked stop's own coordinates
+    instead of a pin's, always keeping the originally picked stop seeded at
+    walk-cost 0 alongside the nearby alternatives.
+    """
+    if endpoint.kind != "stop":
+        raise ValueError("build_node_fallback_seeds requires a stop endpoint")
+    if endpoint.stop_id not in router.stops:
+        raise ValueError(f"Unknown stop: {endpoint.stop_id}")
+
+    stop = router.stops[endpoint.stop_id]
+    k = k or CONFIG.NODE_FALLBACK_K
+    max_r = float(max_radius_m or CONFIG.NODE_FALLBACK_WALK_MAX_M)
+
+    expanded = _expand_seeds_from_point(
+        router, stop.lat, stop.lon, k, max_r,
+        CONFIG.NODE_FALLBACK_MAX_SEEDS, log_label=f"node fallback ({endpoint.stop_id})",
+    )
+
+    seeds: Dict[str, int] = {endpoint.stop_id: 0}
+    for sid, walk_s in expanded.items():
+        if sid != endpoint.stop_id:
+            seeds[sid] = walk_s
+
+    cap = max(1, int(CONFIG.NODE_FALLBACK_MAX_SEEDS))
     if len(seeds) > cap:
-        # Keep the closest cap entries (smallest walk_seconds wins).
-        trimmed = sorted(seeds.items(), key=lambda kv: kv[1])[:cap]
-        seeds = dict(trimmed)
-
-    print(
-        f"[seeds] address pin ({endpoint.lat:.5f},{endpoint.lon:.5f}) "
-        f"nearest={len(nearest)} route_coverage_added={added_from_coverage} "
-        f"total_seeds={len(seeds)} radius_m={int(effective_max)}"
-    )
+        rest = sorted((kv for kv in seeds.items() if kv[0] != endpoint.stop_id), key=lambda kv: kv[1])
+        seeds = {endpoint.stop_id: 0, **dict(rest[:cap - 1])}
 
     return seeds
 
@@ -383,7 +431,13 @@ def annotate_journey_walk_seconds(
     source_seeds: Dict[str, int],
     target_seeds: Dict[str, int],
 ) -> None:
-    """Fill source_walk_seconds / target_walk_seconds on each journey in place.
+    """
+    Fill source_walk_seconds / target_walk_seconds on each journey in place,
+    plus on-demand-ride recommendation flags (mirrors AZ3's own graph-search
+    behaviour of offering a ride instead of walking once the access/egress
+    walk exceeds a threshold). Raw-journey consumers (AZ3 via /api/query-raw)
+    read these directly; formatted consumers (route-by-coords) get the
+    equivalent flag on the Step via _build_address_walk_step.
 
     These are the STRAIGHT-LINE (haversine / WALK_SPEED_MPS) seed estimates
     RAPTOR uses internally for search performance — good enough to decide
@@ -392,6 +446,7 @@ def annotate_journey_walk_seconds(
     `compute_accurate_endpoint_walks` below overwrites these with real OSRM
     walking-route values for the legs actually shown to the rider.
     """
+    threshold = CONFIG.ONDEMAND_WALK_THRESHOLD_SEC
     for journey in journeys:
         legs = journey.get("legs") or []
         if not legs:
@@ -403,6 +458,9 @@ def annotate_journey_walk_seconds(
             egress_stop = _egress_stop_id(journey, legs)
             if egress_stop and egress_stop in target_seeds:
                 journey["target_walk_seconds"] = int(target_seeds[egress_stop])
+        if CONFIG.ONDEMAND_RIDE_ENABLED:
+            journey["source_ondemand_recommended"] = journey.get("source_walk_seconds", 0) >= threshold
+            journey["target_ondemand_recommended"] = journey.get("target_walk_seconds", 0) >= threshold
 
 
 async def compute_accurate_endpoint_walks(

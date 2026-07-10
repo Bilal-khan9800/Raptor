@@ -3,6 +3,9 @@ import { parseTimeToSeconds } from '../../utils/time';
 export default function ItineraryNode({ step, isFirst, isLast }) {
   const isCarpoolLeg = step.Mode === 'carpool' || step.AgencyId === 'CARPOOL';
   const isAddressWalk = Boolean(step.IsAddressLeg);
+  const isNodeFallbackWalk = Boolean(step.IsNodeFallbackLeg);
+  const isAccessWalk = isAddressWalk || isNodeFallbackWalk;
+  const onDemandRecommended = Boolean(step.OnDemandRecommended);
   const delaySec = step.DelaySeconds || 0;
   const delayMin = Math.round(delaySec / 60);
 
@@ -43,7 +46,7 @@ export default function ItineraryNode({ step, isFirst, isLast }) {
       <div className="node-leg-row">
         <div className="node-time-spacer" />
         <div className="node-connector-spacer">
-          <div className={`leg-line-visual ${!step.RouteId ? (isAddressWalk ? 'address-walk' : 'walk') : (isCarpoolLeg ? 'carpool' : 'transit')}`} />
+          <div className={`leg-line-visual ${!step.RouteId ? (isAccessWalk ? 'address-walk' : 'walk') : (isCarpoolLeg ? 'carpool' : 'transit')}`} />
         </div>
         <div className="node-leg-card">
           <div className="leg-main">
@@ -69,6 +72,11 @@ export default function ItineraryNode({ step, isFirst, isLast }) {
               {isCarpoolLeg && delaySec > 0 && (
                 <div className="leg-delay">
                   ⚠ Driver waits — {delayMin} min delay (arrives {step.ArrivalTime.slice(0, 5)})
+                </div>
+              )}
+              {!step.RouteId && onDemandRecommended && (
+                <div className="leg-ondemand">
+                  🚗 Long walk — consider requesting a ride
                 </div>
               )}
               {step.RouteId ? (
