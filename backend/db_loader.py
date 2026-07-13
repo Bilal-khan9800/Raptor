@@ -356,11 +356,15 @@ def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
     session = session or SessionLocal()
     service_date = CONFIG.today_california()
     try:
-        service_rows = _active_services_for_date(session, service_date)
-        active_service_ids = [int(r["service_id"]) for r in service_rows]
-        if not active_service_ids:
-            return []
-
+        # NOTE: deliberately NOT using `_active_services_for_date` here. That
+        # helper requires accounts.agency_account_id IS NOT NULL, because
+        # regular GTFS routes belong to an agency account. A flex route's
+        # calendar service belongs to the rider/driver's own personal
+        # account (see generateDriverFlexRoute in AZ3's trip.service.ts —
+        # accountId: session.user.accountId), which has no agency_account_id,
+        # so that filter silently excluded every flex-route service and this
+        # query always returned zero rows. Check the flex route's own
+        # calendar_service_dates directly instead.
         rows = session.execute(
             text(
                 """
@@ -373,12 +377,14 @@ def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
                 FROM trips t
                 INNER JOIN routes r ON r.id = t.route_id
                 INNER JOIN trip_nodes tn ON tn.trip_id = t.id
+                INNER JOIN calendar_services cs ON cs.service_id = t.service_id
+                INNER JOIN calendar_service_dates csd ON csd.service_id = cs.service_id
                 WHERE r.route_type = 'FLEXIBLE_CAR_ROUTE'
-                  AND t.service_id = ANY(:service_ids)
+                  AND csd.service_date = :service_date
                 ORDER BY t.id, tn.rank
                 """
             ),
-            {"service_ids": active_service_ids},
+            {"service_date": service_date},
         ).mappings().all()
 
         trips_by_id: Dict[int, dict] = {}
