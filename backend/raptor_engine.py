@@ -924,6 +924,25 @@ class RaptorRouter:
                 seen.add(sig)
                 merged.append(j)
 
+        # Independent departure sweeps can each find their own way to the same
+        # single-instance ride (most notably a carpool trip, which has exactly
+        # one real-world departure) and board it after waiting a different
+        # amount of slack time. Those aren't distinct journeys — same trips,
+        # same target — just computed from different starting points in the
+        # window. Keep only the earliest-arriving (= least-wait/least-delay)
+        # variant per exact trip sequence + target combination.
+        best_by_trip_seq: Dict[tuple, dict] = {}
+        for j in merged:
+            key = (
+                tuple(leg.get("trip_id") for leg in j["legs"] if leg.get("type") == "transit"),
+                j.get("target_stop_id"),
+                j.get("target_walk_seconds", 0),
+            )
+            prev = best_by_trip_seq.get(key)
+            if prev is None or j["arrival_time"] < prev["arrival_time"]:
+                best_by_trip_seq[key] = j
+        merged = list(best_by_trip_seq.values())
+
         merged.sort(key=lambda r: r["legs"][0]["departure_time"])
         return {"journeys": merged}
 

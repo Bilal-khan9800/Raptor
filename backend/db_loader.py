@@ -336,3 +336,107 @@ def load_all_data_from_db(
     finally:
         if own_session:
             session.close()
+
+
+def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
+    """
+    Load AZ3 flex-route (carpool) trips for today's California service date
+    directly from Postgres — the same source of truth every other trip loads
+    from. This is what makes a carpool ride survive a RAPTOR restart on its
+    own: the caller (server.py's ``_load_data_task``) registers each returned
+    trip through ``CarpoolService.register_external_ride``, the exact same
+    path an AZ3 HTTP push uses, so RAPTOR doesn't have to wait for AZ3 to
+    re-send anything after a reload.
+
+    Returns raw dicts (not TransitRoute/TransitTrip — those are for the core
+    GTFS router build) since carpool trips are registered incrementally via
+    ``RaptorRouter.add_ride``, not baked into the initial router construction.
+    """
+    own_session = session is None
+    session = session or SessionLocal()
+    service_date = CONFIG.today_california()
+    try:
+        service_rows = _active_services_for_date(session, service_date)
+        active_service_ids = [int(r["service_id"]) for r in service_rows]
+        if not active_service_ids:
+            return []
+
+        rows = session.execute(
+            text(
+                """
+                SELECT t.id AS trip_db_id,
+                       t.shape_id,
+                       tn.rank,
+                       tn.agency_node_id,
+                       tn.arrival_time,
+                       tn.departure_time
+                FROM trips t
+                INNER JOIN routes r ON r.id = t.route_id
+                INNER JOIN trip_nodes tn ON tn.trip_id = t.id
+                WHERE r.route_type = 'FLEXIBLE_CAR_ROUTE'
+                  AND t.service_id = ANY(:service_ids)
+                ORDER BY t.id, tn.rank
+                """
+            ),
+            {"service_ids": active_service_ids},
+        ).mappings().all()
+
+        trips_by_id: Dict[int, dict] = {}
+        shape_ids: set = set()
+        for row in rows:
+            tid = int(row["trip_db_id"])
+            trip = trips_by_id.get(tid)
+            if trip is None:
+                trip = trips_by_id[tid] = {
+                    "trip_db_id": tid,
+                    "shape_id": row["shape_id"],
+                    "stop_ids": [],
+                    "arrival_times": [],
+                    "departure_times": [],
+                }
+                if row["shape_id"] is not None:
+                    shape_ids.add(int(row["shape_id"]))
+            trip["stop_ids"].append(str(row["agency_node_id"]))
+            trip["arrival_times"].append(_time_to_seconds(row["arrival_time"]))
+            trip["departure_times"].append(_time_to_seconds(row["departure_time"]))
+
+        shapes_by_id: Dict[int, list] = defaultdict(list)
+        if shape_ids:
+            shape_rows = session.execute(
+                text(
+                    """
+                    SELECT s.id AS shape_db_id, sp.latitude, sp.longitude, sp.sequence
+                    FROM shapes s
+                    INNER JOIN shape_points sp ON sp.shape_id = s.id
+                    WHERE s.id = ANY(:shape_ids)
+                    ORDER BY s.id, sp.sequence
+                    """
+                ),
+                {"shape_ids": list(shape_ids)},
+            ).mappings().all()
+            for srow in shape_rows:
+                if srow["latitude"] is None or srow["longitude"] is None:
+                    continue
+                shapes_by_id[int(srow["shape_db_id"])].append(
+                    (float(srow["latitude"]), float(srow["longitude"]))
+                )
+
+        result: List[dict] = []
+        for trip in trips_by_id.values():
+            if len(trip["stop_ids"]) < 2:
+                continue
+            shape_id = trip["shape_id"]
+            result.append({
+                "trip_db_id": trip["trip_db_id"],
+                "stop_ids": trip["stop_ids"],
+                "arrival_times": trip["arrival_times"],
+                "departure_times": trip["departure_times"],
+                "shape_coords": shapes_by_id.get(int(shape_id), []) if shape_id is not None else [],
+            })
+        return result
+    except Exception as exc:
+        print(f"[db_load] carpool trip load failed: {exc}")
+        return []
+    finally:
+        if own_session:
+            session.close()

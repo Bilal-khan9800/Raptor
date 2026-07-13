@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 from config import CONFIG, CALIF_TZ, GTFS_DATA_DIR
 from raptor_engine import load_all_data, RaptorRouter
-from db_loader import load_all_data_from_db
+from db_loader import load_all_data_from_db, load_active_carpool_trips
 from footpath_sync import refresh_footpaths_incremental
 from carpool import CarpoolService
 from osrm_client import close_all as close_osrm
@@ -101,6 +101,33 @@ async def _load_data_task():
                     await carpool_service.load(stops_cache)
             except Exception as exc:
                 print(f"[carpool] init failed: {exc}")
+
+            # Postgres is the source of truth for carpool (flex route) trips —
+            # load them directly here, the same way every other trip is
+            # loaded, instead of only relying on AZ3 to push them over HTTP.
+            # This is what makes a carpool ride survive a RAPTOR-only restart:
+            # no need to wait for AZ3's next push or its periodic resync.
+            if CONFIG.use_postgresql():
+                try:
+                    db_carpool_trips = await asyncio.to_thread(load_active_carpool_trips)
+                    loaded_from_db = 0
+                    for trip in db_carpool_trips:
+                        try:
+                            await carpool_service.register_external_ride(
+                                external_id=str(trip["trip_db_id"]),
+                                route_name=f"Flex {trip['trip_db_id']}",
+                                stop_ids=trip["stop_ids"],
+                                departure_times=trip["departure_times"],
+                                arrival_times=trip["arrival_times"],
+                                shape_coords=trip["shape_coords"],
+                            )
+                            loaded_from_db += 1
+                        except ValueError as exc:
+                            print(f"[carpool] skip PostgreSQL trip {trip['trip_db_id']}: {exc}")
+                    print(f"[carpool] loaded {loaded_from_db} carpool trip(s) from PostgreSQL")
+                except Exception as exc:
+                    print(f"[carpool] PostgreSQL carpool load failed: {exc}")
+
             active_carpool_rides = sum(1 for r in carpool_service.rides.values() if r.status == "active")
             print(f"[carpool] {active_carpool_rides} carpool ride(s) in memory after load/sync")
 
@@ -478,6 +505,42 @@ def _journey_sort_key(steps: list) -> tuple:
     return (steps[0]["DepartureTime"], steps[-1]["ArrivalTime"])
 
 
+def _carpool_leg_coverage_seconds(steps: list) -> int:
+    """Total duration of carpool leg(s) in a journey — used as a proxy for how
+    much of the trip the carpool ride actually covers (a longer carpool leg
+    means the ride replaces more of the journey the rider would otherwise
+    have to make some other way)."""
+    total = 0
+    for s in steps:
+        if s.get("Mode") != "carpool" and s.get("AgencyId") != "CARPOOL":
+            continue
+        dep = _parse_hms(s["DepartureTime"])
+        arr = _parse_hms(s["ArrivalTime"])
+        d = arr - dep
+        if d < 0:
+            d += CONFIG.SECONDS_PER_DAY
+        total += d
+    return total
+
+
+def _select_best_carpool_journey(carpool_journeys: list) -> list:
+    """
+    Surface at most ONE carpool-inclusive journey, not a batch of near-
+    duplicates:
+      1. A direct (0-transfer) carpool ride is always preferred over one that
+         requires a transfer.
+      2. Among the preferred tier, prefer the ride that covers more of the
+         trip (largest carpool-leg duration) — the more useful ride.
+    Every other returned journey stays plain transit (no carpool leg).
+    """
+    if not carpool_journeys:
+        return []
+    min_transfers = min(_count_transfers_from_steps(s) for s in carpool_journeys)
+    tier = [s for s in carpool_journeys if _count_transfers_from_steps(s) == min_transfers]
+    best = max(tier, key=_carpool_leg_coverage_seconds)
+    return [best]
+
+
 def _finalize_journeys(journeys: list) -> list:
     best_by_sig: dict = {}
     for steps in journeys:
@@ -492,10 +555,9 @@ def _finalize_journeys(journeys: list) -> list:
             best_by_sig[sig] = (dep, steps)
 
     unique = [v[1] for v in best_by_sig.values()]
-    carpool = sorted([s for s in unique if _has_carpool(s)], key=_journey_sort_key)
     plain = sorted([s for s in unique if not _has_carpool(s)], key=_journey_sort_key)
+    carpool = _select_best_carpool_journey([s for s in unique if _has_carpool(s)])
 
-    carpool = carpool[: CONFIG.MAX_CARPOOL_JOURNEY_OPTIONS]
     combined = plain + carpool
     combined.sort(key=_journey_sort_key)
     return combined
