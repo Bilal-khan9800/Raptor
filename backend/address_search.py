@@ -486,19 +486,44 @@ async def compute_accurate_endpoint_walks(
     `walk_dur = max(osrm, seed)`, so the shown walk never implies the rider
     had *less* time to reach the stop than the search assumed).
 
-    No-ops for node-mode endpoints (nothing to walk from a pin there) and
-    when OSRM is disabled/unreachable (`compute_walking_leg` already falls
-    back to haversine in that case, which is at least consistent with the
-    seconds it's replacing).
+    Also covers NODE mode when node-fallback kicked in (the journey's actual
+    board/alight stop differs from the picked stop): the rider still needs a
+    real walk from the picked node to the stop actually used, so that gets
+    the same OSRM road-distance treatment as an address pin. A pure node-mode
+    endpoint with NO fallback (boarding at the exact picked stop) stays a
+    true no-op — nothing to compute, nothing shown, matching a rider who was
+    already standing at the boarding stop.
 
-    Batches by unique (pin, stop) pair — a query returning many journeys
+    No-ops when OSRM is disabled/unreachable (`compute_walking_leg` already
+    falls back to haversine in that case, which is at least consistent with
+    the seconds it's replacing).
+
+    Batches by unique (anchor, stop) pair — a query returning many journeys
     that all board/alight at the same stop costs exactly one OSRM call per
     side, same as the existing `/api/route-by-coords` polyline pass.
     """
-    if not journeys or not (src_ep.is_coords or dst_ep.is_coords):
+    if not journeys:
         return
     source_seeds = source_seeds or {}
     target_seeds = target_seeds or {}
+
+    src_anchor = (src_ep.lat, src_ep.lon) if src_ep.is_coords else None
+    if not src_ep.is_coords and src_ep.stop_id:
+        src_stop = stops.get(src_ep.stop_id)
+        src_anchor = (src_stop.lat, src_stop.lon) if src_stop is not None else None
+
+    dst_anchor = (dst_ep.lat, dst_ep.lon) if dst_ep.is_coords else None
+    if not dst_ep.is_coords and dst_ep.stop_id:
+        dst_stop = stops.get(dst_ep.stop_id)
+        dst_anchor = (dst_stop.lat, dst_stop.lon) if dst_stop is not None else None
+
+    if src_anchor is None and dst_anchor is None:
+        return
+
+    def _needs_walk(ep: EndPoint, actual_stop_id: Optional[str]) -> bool:
+        if ep.is_coords:
+            return True
+        return actual_stop_id is not None and actual_stop_id != ep.stop_id
 
     src_reqs: Dict[str, Tuple[float, float, float, float]] = {}
     dst_reqs: Dict[str, Tuple[float, float, float, float]] = {}
@@ -507,16 +532,18 @@ async def compute_accurate_endpoint_walks(
         legs = journey.get("legs") or []
         if not legs:
             continue
-        if src_ep.is_coords:
+        if src_anchor is not None:
             board_stop_id = _first_transit_board_stop_id(legs)
-            stop = stops.get(board_stop_id) if board_stop_id else None
-            if stop is not None and board_stop_id not in src_reqs:
-                src_reqs[board_stop_id] = (src_ep.lat, src_ep.lon, stop.lat, stop.lon)
-        if dst_ep.is_coords:
+            if board_stop_id and _needs_walk(src_ep, board_stop_id):
+                stop = stops.get(board_stop_id)
+                if stop is not None and board_stop_id not in src_reqs:
+                    src_reqs[board_stop_id] = (src_anchor[0], src_anchor[1], stop.lat, stop.lon)
+        if dst_anchor is not None:
             egress_stop_id = _egress_stop_id(journey, legs)
-            stop = stops.get(egress_stop_id) if egress_stop_id else None
-            if stop is not None and egress_stop_id not in dst_reqs:
-                dst_reqs[egress_stop_id] = (stop.lat, stop.lon, dst_ep.lat, dst_ep.lon)
+            if egress_stop_id and _needs_walk(dst_ep, egress_stop_id):
+                stop = stops.get(egress_stop_id)
+                if stop is not None and egress_stop_id not in dst_reqs:
+                    dst_reqs[egress_stop_id] = (stop.lat, stop.lon, dst_anchor[0], dst_anchor[1])
 
     if not src_reqs and not dst_reqs:
         return
@@ -532,22 +559,20 @@ async def compute_accurate_endpoint_walks(
         legs = journey.get("legs") or []
         if not legs:
             continue
-        if src_ep.is_coords:
-            entry_stop_id = _first_transit_board_stop_id(legs)
-            res = src_results.get(entry_stop_id)
-            if res is not None:
-                seed = int(source_seeds.get(entry_stop_id, 0))
-                journey["source_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
-                journey["source_walk_distance_m"] = float(res["distance_m"])
-                journey["source_walk_source"] = res.get("source", "osrm")
-        if dst_ep.is_coords:
-            exit_stop_id = _egress_stop_id(journey, legs)
-            res = dst_results.get(exit_stop_id)
-            if res is not None:
-                seed = int(target_seeds.get(exit_stop_id, 0))
-                journey["target_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
-                journey["target_walk_distance_m"] = float(res["distance_m"])
-                journey["target_walk_source"] = res.get("source", "osrm")
+        entry_stop_id = _first_transit_board_stop_id(legs)
+        res = src_results.get(entry_stop_id) if entry_stop_id else None
+        if res is not None:
+            seed = int(source_seeds.get(entry_stop_id, 0))
+            journey["source_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
+            journey["source_walk_distance_m"] = float(res["distance_m"])
+            journey["source_walk_source"] = res.get("source", "osrm")
+        exit_stop_id = _egress_stop_id(journey, legs)
+        res = dst_results.get(exit_stop_id) if exit_stop_id else None
+        if res is not None:
+            seed = int(target_seeds.get(exit_stop_id, 0))
+            journey["target_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
+            journey["target_walk_distance_m"] = float(res["distance_m"])
+            journey["target_walk_source"] = res.get("source", "osrm")
 
 
 async def postprocess_address_destination_journeys(
