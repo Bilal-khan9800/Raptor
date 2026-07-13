@@ -739,6 +739,7 @@ class RaptorRouter:
         if departure_time_seconds is None and window_before is None and window_after is None:
             win_start, win_end = CONFIG.window_bounds()
             seed = win_start
+            user_requested_dep = None
         elif window_before is not None or window_after is not None:
             dep = (CONFIG.departure_seconds() if departure_time_seconds is None
                    else int(departure_time_seconds))
@@ -747,9 +748,11 @@ class RaptorRouter:
             win_start = dep - before
             win_end = dep + after
             seed = dep
+            user_requested_dep = dep
         else:
             win_start, win_end = CONFIG.window_bounds(departure_time_seconds)
             seed = win_start
+            user_requested_dep = departure_time_seconds
 
         cache_key = None
         if CONFIG.QUERY_CACHE_ENABLED:
@@ -769,7 +772,9 @@ class RaptorRouter:
             source_seeds[to_sid] = min(source_seeds.get(to_sid, INF), walk_s)
         target_seeds: Dict[str, int] = {target_stop_id: 0}
 
-        departures = self._collect_departures(source_seeds, win_start, win_end)
+        departures = self._collect_departures(
+            source_seeds, win_start, win_end, user_requested_dep_sec=user_requested_dep
+        )
         if not departures:
             departures = [seed]
 
@@ -781,6 +786,7 @@ class RaptorRouter:
             win_end=win_end,
             min_transfers=min_transfers,
             max_transfers=max_transfers,
+            user_requested_dep_sec=user_requested_dep,
         )
 
         if cache_key is not None:
@@ -822,6 +828,7 @@ class RaptorRouter:
         if not source_seeds or not target_seeds:
             return {"journeys": []}
 
+        user_requested_dep = None
         if departure_time_seconds is None and window_before is None and window_after is None:
             win_start, win_end = CONFIG.window_bounds()
             seed = win_start
@@ -833,11 +840,15 @@ class RaptorRouter:
             win_start = dep - before
             win_end = dep + after
             seed = dep
+            user_requested_dep = dep
         else:
             win_start, win_end = CONFIG.window_bounds(departure_time_seconds)
             seed = win_start
+            user_requested_dep = departure_time_seconds
 
-        departures = self._collect_departures(source_seeds, win_start, win_end)
+        departures = self._collect_departures(
+            source_seeds, win_start, win_end, user_requested_dep_sec=user_requested_dep
+        )
         if not departures:
             departures = [seed]
         return self._run_profile(
@@ -848,12 +859,23 @@ class RaptorRouter:
             win_end=win_end,
             min_transfers=min_transfers,
             max_transfers=max_transfers,
+            user_requested_dep_sec=user_requested_dep,
         )
 
     # ----- departure enumeration (time-window pre-filter) ----- #
     def _collect_departures(self, source_seeds: Dict[str, int],
-                            win_start: int, win_end: int) -> List[int]:
+                            win_start: int, win_end: int,
+                            user_requested_dep_sec: Optional[int] = None) -> List[int]:
         deps = set()
+        carpool_max_wait = CONFIG.CARPOOL_MAX_WAIT_SEC
+        routes = self.routes
+
+        # Always sweep the caller's exact requested departure when it falls in
+        # the window — required for late carpool boarding (ride at 12:05,
+        # user searches 12:08).
+        if user_requested_dep_sec is not None:
+            if win_start <= int(user_requested_dep_sec) <= win_end:
+                deps.add(int(user_requested_dep_sec))
 
         # For each seed stop, find every route departure inside the window
         # and translate it back to an effective source departure time
@@ -865,12 +887,23 @@ class RaptorRouter:
             stop = self.stops.get(stop_id)
             access = walk + (stop.rider_transit_time_sec if stop is not None else 0)
             for rid in self.stop_to_routes.get(stop_id, ()):
+                route = routes.get(rid)
                 pos = self.route_stop_index[rid][stop_id]
                 dep_list, _ = self.route_pos_trips[rid][pos]
-                lo = bisect_left(dep_list, win_start + access)
-                hi = bisect_right(dep_list, win_end + access)
-                for d in dep_list[lo:hi]:
-                    deps.add(d - access)
+                is_carpool = route is not None and route.agency_id == "CARPOOL"
+                if is_carpool:
+                    # Include scheduled carpool deps the rider can still catch:
+                    # leave at (sched - access) and board up to carpool_max_wait
+                    # after the scheduled departure.
+                    for d in dep_list:
+                        eff = d - access
+                        if eff <= win_end and (d + carpool_max_wait) >= (win_start + access):
+                            deps.add(eff)
+                else:
+                    lo = bisect_left(dep_list, win_start + access)
+                    hi = bisect_right(dep_list, win_end + access)
+                    for d in dep_list[lo:hi]:
+                        deps.add(d - access)
 
         ordered = sorted(deps, reverse=True)  # latest -> earliest (rRAPTOR sweep)
         if len(ordered) > CONFIG.MAX_DEPARTURES:
@@ -881,7 +914,8 @@ class RaptorRouter:
     # ----- profile query: every distinct departure variant in the window ----- #
     def _run_profile(self, source_seeds, target_seeds, departures,
                      win_start, win_end,
-                     min_transfers: int = 0, max_transfers: Optional[int] = None):
+                     min_transfers: int = 0, max_transfers: Optional[int] = None,
+                     user_requested_dep_sec: Optional[int] = None):
         """
         Return EVERY distinct journey whose first-leg departure falls inside the
         window — not just the single earliest-arrival one.
@@ -907,6 +941,7 @@ class RaptorRouter:
                 win_end=win_end,
                 min_transfers=min_transfers,
                 max_transfers=max_transfers,
+                user_requested_dep_sec=user_requested_dep_sec,
             )
             for j in res["journeys"]:
                 legs = j["legs"]
@@ -949,7 +984,8 @@ class RaptorRouter:
     # ----- the incremental Range RAPTOR sweep ----- #
     def _run_range_raptor(self, source_seeds, target_seeds,
                           departures_desc, win_start, win_end,
-                          min_transfers: int = 0, max_transfers: Optional[int] = None):
+                          min_transfers: int = 0, max_transfers: Optional[int] = None,
+                          user_requested_dep_sec: Optional[int] = None):
         # Local bindings for the hot loop.
         stops = self.stops
         routes = self.routes
@@ -1025,9 +1061,13 @@ class RaptorRouter:
 
         # Resolve source seed ids once.
         source_seed_items: List[Tuple[int, str, int]] = []
+        source_zero_walk: set = set()
         for sid, walk in source_seeds.items():
             try:
-                source_seed_items.append((self._ensure_stop_idx(sid), sid, int(walk)))
+                s_idx = self._ensure_stop_idx(sid)
+                source_seed_items.append((s_idx, sid, int(walk)))
+                if int(walk) == 0:
+                    source_zero_walk.add(s_idx)
             except KeyError:
                 continue
 
@@ -1166,6 +1206,13 @@ class RaptorRouter:
                         prev = prev_arrival[s_idx]
                         if prev < INF:
                             min_dep = board_ready.get(s_idx, prev) + (buffer if k > 1 else 0)
+                            # At the picked boarding node (walk=0), the rider is
+                            # already at the stop at the sweep departure — do not
+                            # require rider-transit-time before a flex carpool board.
+                            if is_carpool and k == 1 and s_idx in source_zero_walk:
+                                min_dep = prev + (buffer if k > 1 else 0)
+                                if user_requested_dep_sec is not None:
+                                    min_dep = max(min_dep, int(user_requested_dep_sec))
                             dep_list, tid_list = pos_trips[pos]
                             i = bisect_left(dep_list, min_dep)
                             if i < len(dep_list):
@@ -1178,12 +1225,18 @@ class RaptorRouter:
                                     trip_arr = trips[cur_trip].arrival_times
                             elif is_carpool and dep_list:
                                 sched_dep = dep_list[-1]
-                                wait = min_dep - sched_dep
-                                if 0 < wait <= carpool_max_wait:
-                                    if cur_trip is None or min_dep < board_time:
+                                target_board = min_dep
+                                if (user_requested_dep_sec is not None
+                                        and k == 1
+                                        and s_idx in source_zero_walk
+                                        and user_requested_dep_sec >= sched_dep):
+                                    target_board = max(min_dep, int(user_requested_dep_sec))
+                                wait = target_board - sched_dep
+                                if 0 <= wait <= carpool_max_wait:
+                                    if cur_trip is None or target_board < board_time:
                                         cur_trip = tid_list[-1]
                                         board_stop_id = stop_id
-                                        board_time = min_dep
+                                        board_time = target_board if wait > 0 else sched_dep
                                         board_delay = wait
                                         trip_arr = trips[cur_trip].arrival_times
 
@@ -1266,6 +1319,7 @@ class RaptorRouter:
                     continue
                 if sum(1 for leg in legs if leg["type"] == "transit") - 1 > CONFIG.MAX_TRANSFERS:
                     continue
+                self._normalize_carpool_output_legs(legs, user_requested_dep_sec)
                 first_dep = legs[0]["departure_time"]
                 # Keep only journeys whose EFFECTIVE ORIGIN DEPARTURE (the moment
                 # the traveler leaves the origin) is inside the window. That is the
@@ -1281,7 +1335,12 @@ class RaptorRouter:
                 access_walk = int(source_seeds.get(first_transit_leg.get("from_stop_id"), 0))
                 board_stop = stops.get(first_transit_leg.get("from_stop_id"))
                 access_rtt = board_stop.rider_transit_time_sec if board_stop is not None else 0
-                eff_dep = first_dep - access_walk - access_rtt
+                if user_requested_dep_sec is not None:
+                    # Caller anchor (e.g. AZ3 search time) is the origin departure;
+                    # do not re-subtract RTT after carpool delay normalisation.
+                    eff_dep = int(user_requested_dep_sec)
+                else:
+                    eff_dep = first_dep - access_walk - access_rtt
                 if not (win_start <= eff_dep <= win_end):
                     continue
                 sig = (first_dep, j["arrival_time"],
@@ -1290,19 +1349,92 @@ class RaptorRouter:
                 if sig in seen:
                     continue
                 seen.add(sig)
+                pin_arrival = self._pin_arrival_from_legs(
+                    legs, tgt_sid, j["target_walk"], j["target_egress_rtt"]
+                )
                 results.append({
-                    "arrival_time": j["arrival_time"],
+                    "arrival_time": pin_arrival,
                     "stop_arrival": j["stop_arrival"],
                     "target_stop_id": tgt_sid,
                     "target_walk_seconds": j["target_walk"],
                     "target_egress_rider_transit_seconds": j["target_egress_rtt"],
                     "source_rider_transit_seconds": access_rtt,
+                    "user_requested_departure_sec": user_requested_dep_sec,
                     "num_transfers": j["num_transfers"],
                     "legs": legs,
                 })
 
         results.sort(key=lambda r: r["legs"][0]["departure_time"])
         return {"journeys": results}
+
+  # ----- carpool delay normalisation (output only) ----- #
+    def _normalize_carpool_output_legs(self, legs: List[dict],
+                                       user_requested_dep_sec: Optional[int]) -> None:
+        """
+        Rewrite CARPOOL leg times for the API response.
+
+        Delay semantics (matches AZ3 graph-search flex routes):
+          delay = max(0, user_requested_departure - scheduled_departure)
+        e.g. user searches 12:04, ride scheduled 12:05 -> delay 0, dep 12:05.
+             user searches 12:08, ride scheduled 12:05 -> delay 3 min, dep 12:08.
+
+        The internal RAPTOR search may have used rider-transit-time-adjusted
+        boarding readiness; this pass overwrites only the exported leg times
+        so AZ3 can display them without re-deriving or double-counting delay.
+        """
+        primary_delay = 0
+        first_carpool_seen = False
+        routes = self.routes
+        trips = self.trips
+
+        for leg in legs:
+            if leg.get("type") != "transit":
+                continue
+            trip = trips.get(leg.get("trip_id"))
+            if trip is None:
+                continue
+            route = routes.get(trip.route_id)
+            if route is None or route.agency_id != "CARPOOL":
+                leg["delay_seconds"] = int(leg.get("delay_seconds") or 0)
+                continue
+
+            try:
+                board_pos = trip.stop_sequence.index(leg["from_stop_id"])
+                alight_pos = trip.stop_sequence.index(leg["to_stop_id"])
+            except ValueError:
+                continue
+
+            sched_dep = int(trip.departure_times[board_pos])
+            sched_arr = int(trip.arrival_times[alight_pos])
+
+            if not first_carpool_seen and user_requested_dep_sec is not None:
+                delay = max(0, int(user_requested_dep_sec) - sched_dep)
+                first_carpool_seen = True
+                primary_delay = delay
+            else:
+                delay = primary_delay
+
+            leg["scheduled_departure_time"] = sched_dep
+            leg["scheduled_arrival_time"] = sched_arr
+            leg["delay_seconds"] = delay
+            leg["departure_time"] = sched_dep + delay
+            leg["arrival_time"] = sched_arr + delay
+
+    def _pin_arrival_from_legs(self, legs: List[dict], target_stop_id: str,
+                               target_walk: int, egress_rtt: int) -> int:
+        """Pin-effective arrival from the (normalised) last transit leg."""
+        last_transit = None
+        for leg in reversed(legs):
+            if leg.get("type") == "transit":
+                last_transit = leg
+                break
+        if last_transit is None:
+            return 0
+        alight_sid = last_transit.get("to_stop_id")
+        if alight_sid != target_stop_id:
+            # Journey ends with a walk after the last ride; use last transit arr.
+            pass
+        return int(last_transit["arrival_time"]) + int(egress_rtt or 0) + int(target_walk or 0)
 
     # ----- path reconstruction ----- #
     def _reconstruct_path(self, target_stop_id, last_round, parent, source_seeds):
