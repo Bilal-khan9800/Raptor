@@ -804,7 +804,8 @@ class RaptorRouter:
                         window_before: Optional[int] = None,
                         window_after: Optional[int] = None,
                         min_transfers: int = 0,
-                        max_transfers: Optional[int] = None):
+                        max_transfers: Optional[int] = None,
+                        exhaustive: bool = False):
         """
         Coordinate-aware RAPTOR.
 
@@ -814,6 +815,13 @@ class RaptorRouter:
         Both 'pure-node' (single-entry dict with value 0) and 'pure-address'
         (dict of K nearest stops) seeds funnel through here, so all four cases
         (node->node, node->addr, addr->node, addr->addr) share one code path.
+
+        `exhaustive=True` disables EARLY_STOP_FIRST_JOURNEY for this query, so
+        every round is scanned even after a target seed has been reached. The
+        long-access fallback needs it: its widened target seeds can put a far
+        stop within reach on round 1 via a 77-minute egress walk, and early
+        stop would then never scan round 2 — hiding the transfer that actually
+        drops the rider at the door 38 minutes sooner.
 
         Returns the same shape as query_range. The route reconstruction emits
         legs between actual stops; the caller is responsible for prepending /
@@ -860,6 +868,7 @@ class RaptorRouter:
             min_transfers=min_transfers,
             max_transfers=max_transfers,
             user_requested_dep_sec=user_requested_dep,
+            exhaustive=exhaustive,
         )
 
     # ----- departure enumeration (time-window pre-filter) ----- #
@@ -915,7 +924,8 @@ class RaptorRouter:
     def _run_profile(self, source_seeds, target_seeds, departures,
                      win_start, win_end,
                      min_transfers: int = 0, max_transfers: Optional[int] = None,
-                     user_requested_dep_sec: Optional[int] = None):
+                     user_requested_dep_sec: Optional[int] = None,
+                     exhaustive: bool = False):
         """
         Return EVERY distinct journey whose first-leg departure falls inside the
         window — not just the single earliest-arrival one.
@@ -942,6 +952,7 @@ class RaptorRouter:
                 min_transfers=min_transfers,
                 max_transfers=max_transfers,
                 user_requested_dep_sec=user_requested_dep_sec,
+                exhaustive=exhaustive,
             )
             for j in res["journeys"]:
                 legs = j["legs"]
@@ -985,7 +996,8 @@ class RaptorRouter:
     def _run_range_raptor(self, source_seeds, target_seeds,
                           departures_desc, win_start, win_end,
                           min_transfers: int = 0, max_transfers: Optional[int] = None,
-                          user_requested_dep_sec: Optional[int] = None):
+                          user_requested_dep_sec: Optional[int] = None,
+                          exhaustive: bool = False):
         # Local bindings for the hot loop.
         stops = self.stops
         routes = self.routes
@@ -1075,6 +1087,7 @@ class RaptorRouter:
         # past the first direct hit instead of bailing on EARLY_STOP_FIRST_JOURNEY.
         early_stop = (
             CONFIG.EARLY_STOP_FIRST_JOURNEY
+            and not exhaustive
             and int(min_transfers) == 0
             and (max_transfers is None or int(max_transfers) == 0)
         )

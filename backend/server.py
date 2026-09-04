@@ -34,6 +34,7 @@ from address_search import (
     EndPoint,
     build_seeds,
     build_node_fallback_seeds,
+    build_long_access_seeds,
     compute_walking_legs_batch,
     postprocess_address_destination_journeys,
     _first_transit_board_stop_id,
@@ -619,6 +620,11 @@ async def get_status():
         "node_fallback_k": CONFIG.NODE_FALLBACK_K,
         "node_fallback_walk_max_m": CONFIG.NODE_FALLBACK_WALK_MAX_M,
         "node_fallback_max_seeds": CONFIG.NODE_FALLBACK_MAX_SEEDS,
+        "long_access_enabled": CONFIG.LONG_ACCESS_ENABLED,
+        "long_access_max_m": CONFIG.LONG_ACCESS_MAX_M,
+        "long_access_k": CONFIG.LONG_ACCESS_K,
+        "long_access_max_seeds": CONFIG.LONG_ACCESS_MAX_SEEDS,
+        "long_access_ride_threshold_m": CONFIG.LONG_ACCESS_RIDE_THRESHOLD_M,
         "ondemand_ride_enabled": CONFIG.ONDEMAND_RIDE_ENABLED,
         "ondemand_walk_threshold_sec": CONFIG.ONDEMAND_WALK_THRESHOLD_SEC,
         "transfer_preference_buffer_sec": CONFIG.TRANSFER_PREFERENCE_BUFFER_SEC,
@@ -1081,8 +1087,13 @@ async def _run_query_raw(
         return {"journeys": [], "diagnostics": {**diagnostics, "reason": "seed_error", "error": str(exc)}}
 
     if not source_seeds or not target_seeds:
+        # An address with NO stop inside the normal walk radius is precisely the
+        # transit-desert case the long-access fallback exists for, so don't bail
+        # here — let _search_with_node_fallback widen the radius and price the
+        # access leg as a rideshare. Only give up when that is switched off.
         print(f"[query-raw] empty seeds src={len(source_seeds)} tgt={len(target_seeds)}")
-        return {"journeys": [], "diagnostics": {**diagnostics, "reason": "no_seeds"}}
+        if not CONFIG.LONG_ACCESS_ENABLED:
+            return {"journeys": [], "diagnostics": {**diagnostics, "reason": "no_seeds"}}
 
     dep_seconds = None
     if earliest_dep:
@@ -1117,7 +1128,10 @@ async def _run_query_raw(
     # nearby stops internally. diagnostics.source/target still report the
     # originally-selected node/pin (built from src/dst directly, above),
     # independent of any fallback.
-    result, source_seeds, target_seeds, fallback_used = await _search_with_node_fallback(
+    (
+        result, source_seeds, target_seeds, fallback_used,
+        source_ride_stop_ids, target_ride_stop_ids,
+    ) = await _search_with_node_fallback(
         src, dst, k=nearest_k, max_radius_m=nearest_radius_m,
         dep_seconds=dep_seconds,
         window_before_sec=window_before_sec, window_after_sec=window_after_sec,
@@ -1125,7 +1139,8 @@ async def _run_query_raw(
     )
 
     result = await postprocess_address_destination_journeys(
-        result, src, dst, source_seeds, target_seeds, router_instance.stops
+        result, src, dst, source_seeds, target_seeds, router_instance.stops,
+        source_ride_stop_ids, target_ride_stop_ids,
     )
 
     journey_count = len(result.get("journeys", [])) if isinstance(result, dict) else 0
@@ -1138,6 +1153,11 @@ async def _run_query_raw(
         **diagnostics,
         "journey_count": journey_count,
         "node_fallback_used": fallback_used,
+        "long_access_used": bool(fallback_used.get("long_access")),
+        "ride_access_stops": {
+            "source": sorted(source_ride_stop_ids),
+            "target": sorted(target_ride_stop_ids),
+        },
     }
     return result
 
@@ -1216,8 +1236,19 @@ async def _search_with_node_fallback(
         address side's seeds (already maximally expanded on the primary
         attempt) are reused unchanged rather than recomputed.
 
+    Finally, if BOTH of those still produce nothing and at least one side is
+    an address pin, run the long-access fallback: re-seed the pin side(s) out
+    to CONFIG.LONG_ACCESS_MAX_M, pricing every seed past
+    CONFIG.LONG_ACCESS_RIDE_THRESHOLD_M as a DRIVE. That is what lets a pin in
+    a transit desert (San Ramon) reach a station 8 miles away by rideshare and
+    return the same journey AZ3's graph search finds, instead of no journey at
+    all. See build_long_access_seeds() for why the drive pricing is essential.
+
     Returns (result, source_seeds, target_seeds, fallback_used) where
-    fallback_used is {"source": bool, "target": bool}.
+    fallback_used is {"source": bool, "target": bool, "long_access": bool} and
+    the seed dicts are whichever attempt actually produced the result.
+    Also returns the stop ids whose access leg is a rideshare rather than a
+    walk, so post-processing measures them on the driving profile.
 
     `source_seeds`/`target_seeds` may be passed in already built (callers that
     validated non-empty seeds before invoking this) to avoid recomputing the
@@ -1257,9 +1288,56 @@ async def _search_with_node_fallback(
             )
             result = fb_result
             source_seeds, target_seeds = fb_source_seeds, fb_target_seeds
+            acceptable = fb_acceptable
             fallback_used = {"source": src.kind == "stop", "target": dst.kind == "stop"}
 
-    return result, source_seeds, target_seeds, fallback_used
+    fallback_used["long_access"] = False
+    source_ride_stop_ids: set = set()
+    target_ride_stop_ids: set = set()
+
+    if not acceptable and CONFIG.LONG_ACCESS_ENABLED:
+        la_source_seeds, la_source_ride = build_long_access_seeds(
+            src, router_instance, source_seeds
+        )
+        la_target_seeds, la_target_ride = build_long_access_seeds(
+            dst, router_instance, target_seeds
+        )
+        widened = (
+            la_source_seeds != source_seeds or la_target_seeds != target_seeds
+        )
+        if widened:
+            # exhaustive=True: the widened target seeds can make a far stop
+            # reachable on round 1 behind a very long egress walk, and the
+            # default early-stop would then never scan round 2 — hiding the
+            # transfer that actually drops the rider at the door. This retry
+            # only runs when the normal search found nothing, so the extra
+            # rounds cost nothing on the happy path.
+            la_result = await asyncio.to_thread(
+                lambda: router_instance.query_by_coords(
+                    la_source_seeds, la_target_seeds, dep_seconds,
+                    window_before_sec, window_after_sec,
+                    exhaustive=True,
+                )
+            )
+            la_acceptable = [
+                j for j in la_result.get("journeys", [])
+                if _journey_is_acceptable(j["legs"])
+            ]
+            if la_acceptable:
+                print(
+                    f"[long-access] normal seeds produced 0 journeys, "
+                    f"long-access produced {len(la_acceptable)} "
+                    f"(ride-access seeds src={len(la_source_ride)} tgt={len(la_target_ride)})"
+                )
+                result = la_result
+                source_seeds, target_seeds = la_source_seeds, la_target_seeds
+                source_ride_stop_ids, target_ride_stop_ids = la_source_ride, la_target_ride
+                fallback_used["long_access"] = True
+
+    return (
+        result, source_seeds, target_seeds, fallback_used,
+        source_ride_stop_ids, target_ride_stop_ids,
+    )
 
 
 @app.post("/api/route-by-coords")
@@ -1287,27 +1365,35 @@ async def route_by_coords(body: RouteByCoordsBody):
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
-    if not source_seeds:
-        return JSONResponse({
-            "error": "No transit stops within walking distance of source. "
-                     "Try widening nearest_radius_m or picking a different pin."
-        }, status_code=400)
-    if not target_seeds:
-        return JSONResponse({
-            "error": "No transit stops within walking distance of destination. "
-                     "Try widening nearest_radius_m or picking a different pin."
-        }, status_code=400)
+    # Empty seeds are not fatal while the long-access fallback is enabled: it
+    # widens the radius and prices the access leg as a rideshare (see
+    # build_long_access_seeds). Only refuse outright when it is switched off.
+    if not CONFIG.LONG_ACCESS_ENABLED:
+        if not source_seeds:
+            return JSONResponse({
+                "error": "No transit stops within walking distance of source. "
+                         "Try widening nearest_radius_m or picking a different pin."
+            }, status_code=400)
+        if not target_seeds:
+            return JSONResponse({
+                "error": "No transit stops within walking distance of destination. "
+                         "Try widening nearest_radius_m or picking a different pin."
+            }, status_code=400)
 
     dep_seconds = _parse_hms(body.earliest_dep) if body.earliest_dep else None
 
-    result, source_seeds, target_seeds, fallback_used = await _search_with_node_fallback(
+    (
+        result, source_seeds, target_seeds, fallback_used,
+        source_ride_stop_ids, target_ride_stop_ids,
+    ) = await _search_with_node_fallback(
         src, dst, k=body.nearest_k, max_radius_m=body.nearest_radius_m,
         dep_seconds=dep_seconds,
         source_seeds=source_seeds, target_seeds=target_seeds,
     )
 
     result = await postprocess_address_destination_journeys(
-        result, src, dst, source_seeds, target_seeds, stops_cache
+        result, src, dst, source_seeds, target_seeds, stops_cache,
+        source_ride_stop_ids, target_ride_stop_ids,
     )
 
     src_lat, src_lon, src_label = _endpoint_pin_coords(src)

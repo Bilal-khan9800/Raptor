@@ -307,6 +307,39 @@ class Config:
     NODE_FALLBACK_WALK_MAX_M: float = _get_float("RAPTOR_NODE_FALLBACK_WALK_MAX_M", 3218.7)  # ~2 mi
     NODE_FALLBACK_MAX_SEEDS: int = _get_int("RAPTOR_NODE_FALLBACK_MAX_SEEDS", 20)
 
+    # ----- Long-access fallback (address pin in a transit desert) --------- #
+    # AZ3's Neo4j graph search never limits a rider's access leg to walking
+    # distance. It resolves a Primary / Station / Hub node per side (the Hub
+    # radius is AZ3's global `hubNodeDistance`, 7.5 mi at the time of writing)
+    # and, when that pin->node leg is longer than the global
+    # `rideOnDemandTriggerDistanceThreshold` (5 mi), it re-measures the leg with
+    # the DRIVING profile and offers it as a rideshare instead of a walk.
+    #
+    # RAPTOR's address seeds stop at ADDRESS_ACCESS_WALK_MAX_M, so a pin with no
+    # transit inside that radius returns zero journeys while the graph search
+    # returns "rideshare 7.9 mi to West Dublin/Pleasanton BART, then BART".
+    # This fallback closes that gap: it re-seeds the pin side(s) out to
+    # LONG_ACCESS_MAX_M and prices every seed beyond LONG_ACCESS_RIDE_THRESHOLD_M
+    # as a DRIVE (that leg is a rideshare, not a walk), so the departure
+    # enumeration boards the rider ~13 minutes after they leave home rather than
+    # ~3 hours later.
+    #
+    # It runs ONLY after the normal search produced zero acceptable journeys, so
+    # the happy path costs exactly nothing. The expanded seed set is a superset
+    # of the normal one, so the retry can only ever find more journeys.
+    LONG_ACCESS_ENABLED: bool = _get_bool("RAPTOR_LONG_ACCESS_ENABLED", True)
+    # Keep in step with AZ3's `hubNodeDistance` (miles -> metres).
+    LONG_ACCESS_MAX_M: float = _get_float("RAPTOR_LONG_ACCESS_MAX_M", 12070.08)  # 7.5 mi
+    LONG_ACCESS_K: int = _get_int("RAPTOR_LONG_ACCESS_K", 12)
+    LONG_ACCESS_MAX_SEEDS: int = _get_int("RAPTOR_LONG_ACCESS_MAX_SEEDS", 40)
+    # Keep in step with AZ3's `rideOnDemandTriggerDistanceThreshold` (miles -> metres).
+    # Seeds farther than this are drive-priced and reported as ride-on-demand access.
+    LONG_ACCESS_RIDE_THRESHOLD_M: float = _get_float("RAPTOR_LONG_ACCESS_RIDE_THRESHOLD_M", 8046.72)  # 5 mi
+    # Seed-time drive speed estimate (~30 mph). Only used to rank/enumerate
+    # departures; the leg actually shown to the rider is re-measured with OSRM
+    # driving in compute_accurate_endpoint_walks (and again by AZ3).
+    LONG_ACCESS_DRIVE_SPEED_MPS: float = _get_float("RAPTOR_LONG_ACCESS_DRIVE_SPEED_MPS", 13.4)
+
     @classmethod
     def nearest_stops_tiers(cls) -> list:
         """Parsed ascending tier list, capped by NEAREST_STOPS_MAX_RADIUS_M."""
