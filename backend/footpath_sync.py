@@ -180,6 +180,11 @@ def refresh_footpaths_incremental(
             after = sum(len(s.footpaths) for s in router.stops.values())
             edges_added = max(0, (after - before) // 2)
 
+        # The search reads footpaths through a cache of resolved stop indices,
+        # so rebuilding the edges without rebuilding that cache would leave the
+        # router relaxing the OLD transfer graph.
+        router._build_footpath_indices()
+
         for sid in affected_stop_ids:
             stop = router.stops.get(sid)
             if stop is None:

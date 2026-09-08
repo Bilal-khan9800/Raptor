@@ -24,17 +24,17 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from config import CONFIG, CALIF_TZ, GTFS_DATA_DIR
-from raptor_engine import load_all_data, RaptorRouter
+from config import CONFIG, CALIF_TZ, DEFAULT_SETTINGS, RuntimeSettings
+from raptor_engine import RaptorRouter
 from db_loader import load_all_data_from_db, load_active_carpool_trips
 from footpath_sync import refresh_footpaths_incremental
 from carpool import CarpoolService
 from osrm_client import close_all as close_osrm
 from address_search import (
     EndPoint,
+    access_radius_ladder,
+    build_access_seeds,
     build_seeds,
-    build_node_fallback_seeds,
-    build_long_access_seeds,
     compute_walking_legs_batch,
     postprocess_address_destination_journeys,
     _first_transit_board_stop_id,
@@ -68,21 +68,15 @@ async def _load_data_task():
     global router_instance, carpool_service, stops_cache, shapes_cache
     global system_nodes_cache, system_links_cache, data_loaded
     try:
-        if CONFIG.use_postgresql():
-            print("--- Loading transit data from AZ3 PostgreSQL ---")
-            (
-                stops,
-                routes,
-                trips,
-                shapes,
-                system_nodes_cache,
-                system_links_cache,
-            ) = await asyncio.to_thread(load_all_data_from_db)
-        else:
-            print(f"--- LOADING GTFS from {GTFS_DATA_DIR} ---")
-            stops, routes, trips, shapes = await asyncio.to_thread(load_all_data, str(GTFS_DATA_DIR))
-            system_nodes_cache = []
-            system_links_cache = []
+        print("--- Loading transit data from AZ3 PostgreSQL ---")
+        (
+            stops,
+            routes,
+            trips,
+            shapes,
+            system_nodes_cache,
+            system_links_cache,
+        ) = await asyncio.to_thread(load_all_data_from_db)
         router_instance = await asyncio.to_thread(RaptorRouter, stops, routes, trips, shapes)
         stops_cache = stops
         shapes_cache = shapes
@@ -108,26 +102,25 @@ async def _load_data_task():
             # loaded, instead of only relying on AZ3 to push them over HTTP.
             # This is what makes a carpool ride survive a RAPTOR-only restart:
             # no need to wait for AZ3's next push or its periodic resync.
-            if CONFIG.use_postgresql():
-                try:
-                    db_carpool_trips = await asyncio.to_thread(load_active_carpool_trips)
-                    loaded_from_db = 0
-                    for trip in db_carpool_trips:
-                        try:
-                            await carpool_service.register_external_ride(
-                                external_id=str(trip["trip_db_id"]),
-                                route_name=f"Flex {trip['trip_db_id']}",
-                                stop_ids=trip["stop_ids"],
-                                departure_times=trip["departure_times"],
-                                arrival_times=trip["arrival_times"],
-                                shape_coords=trip["shape_coords"],
-                            )
-                            loaded_from_db += 1
-                        except ValueError as exc:
-                            print(f"[carpool] skip PostgreSQL trip {trip['trip_db_id']}: {exc}")
-                    print(f"[carpool] loaded {loaded_from_db} carpool trip(s) from PostgreSQL")
-                except Exception as exc:
-                    print(f"[carpool] PostgreSQL carpool load failed: {exc}")
+            try:
+                db_carpool_trips = await asyncio.to_thread(load_active_carpool_trips)
+                loaded_from_db = 0
+                for trip in db_carpool_trips:
+                    try:
+                        await carpool_service.register_external_ride(
+                            external_id=str(trip["trip_db_id"]),
+                            route_name=f"Flex {trip['trip_db_id']}",
+                            stop_ids=trip["stop_ids"],
+                            departure_times=trip["departure_times"],
+                            arrival_times=trip["arrival_times"],
+                            shape_coords=trip["shape_coords"],
+                        )
+                        loaded_from_db += 1
+                    except ValueError as exc:
+                        print(f"[carpool] skip PostgreSQL trip {trip['trip_db_id']}: {exc}")
+                print(f"[carpool] loaded {loaded_from_db} carpool trip(s) from PostgreSQL")
+            except Exception as exc:
+                print(f"[carpool] PostgreSQL carpool load failed: {exc}")
 
             active_carpool_rides = sum(1 for r in carpool_service.rides.values() if r.status == "active")
             print(f"[carpool] {active_carpool_rides} carpool ride(s) in memory after load/sync")
@@ -449,7 +442,7 @@ def _build_address_walk_step(
     duration_s = walk_info["duration_s"] or 0
     arrival_time_seconds = int(departure_time_seconds + duration_s)
     ondemand = bool(
-        CONFIG.ONDEMAND_RIDE_ENABLED and duration_s >= CONFIG.ONDEMAND_WALK_THRESHOLD_SEC
+        duration_s >= DEFAULT_SETTINGS.ondemand_walk_threshold_sec
     )
     return {
         "FromStop": from_label,
@@ -506,48 +499,68 @@ def _journey_sort_key(steps: list) -> tuple:
     return (steps[0]["DepartureTime"], steps[-1]["ArrivalTime"])
 
 
-def _carpool_leg_coverage_seconds(steps: list) -> int:
-    """Total duration of carpool leg(s) in a journey — used as a proxy for how
-    much of the trip the carpool ride actually covers (a longer carpool leg
-    means the ride replaces more of the journey the rider would otherwise
-    have to make some other way)."""
-    total = 0
+def _carpool_ride_identity(steps: list) -> tuple:
+    """
+    What physically distinguishes one carpool journey from another: which
+    driver's ride(s) it uses, where it ends, and when it gets there.
+
+    Two journeys sharing all three are not two options — they are the same car
+    boarded at two different points along its route. That is the case worth
+    collapsing, and it is a property of the journeys themselves, so no cap on
+    how many carpool results may be shown is needed to detect it.
+    """
+    rides = tuple(
+        s.get("RouteLongId") or s.get("RouteId")
+        for s in steps
+        if s.get("Mode") == "carpool" or s.get("AgencyId") == "CARPOOL"
+    )
+    return (rides, steps[-1].get("ToStopId"), steps[-1].get("ArrivalTime"))
+
+
+def _first_carpool_board_seconds(steps: list) -> int:
     for s in steps:
-        if s.get("Mode") != "carpool" and s.get("AgencyId") != "CARPOOL":
-            continue
-        dep = _parse_hms(s["DepartureTime"])
-        arr = _parse_hms(s["ArrivalTime"])
-        d = arr - dep
-        if d < 0:
-            d += CONFIG.SECONDS_PER_DAY
-        total += d
-    return total
+        if s.get("Mode") == "carpool" or s.get("AgencyId") == "CARPOOL":
+            return _parse_hms(s["DepartureTime"])
+    return 0
 
 
-def _select_best_carpool_journey(carpool_journeys: list) -> list:
+def _collapse_duplicate_carpool_rides(journeys: list) -> list:
     """
-    Surface at most ONE carpool-inclusive journey, not a batch of near-
-    duplicates:
-      1. A direct (0-transfer) carpool ride is always preferred over one that
-         requires a transfer.
-      2. Among the preferred tier, prefer the ride that covers more of the
-         trip (largest carpool-leg duration) — the more useful ride.
-    Every other returned journey stays plain transit (no carpool leg).
+    Collapse journeys that ride the same car to the same place at the same time.
+
+    The case this exists for: a carpool runs D -> E -> F while a train runs
+    A -> D -> E. RAPTOR correctly finds both "train to D, carpool D->F" and
+    "train to E, carpool E->F". Same driver, same arrival — one real option
+    presented twice.
+
+    The survivor is the one that boards the carpool LATEST: it spends less time
+    in the car and rides the scheduled service further, which is both the
+    better trip and the one a rider recognises as sensible. Fewer transfers
+    still wins first.
+
+    Journeys using genuinely different rides keep their own identity and all
+    survive — this replaces a rule that discarded every carpool result but one,
+    which also hid second drivers and later departures.
     """
-    if not carpool_journeys:
+    if not journeys:
         return []
-    min_transfers = min(_count_transfers_from_steps(s) for s in carpool_journeys)
-    tier = [s for s in carpool_journeys if _count_transfers_from_steps(s) == min_transfers]
-    best = max(tier, key=_carpool_leg_coverage_seconds)
-    return [best]
+    best: dict = {}
+    for steps in journeys:
+        key = _carpool_ride_identity(steps)
+        rank = (_count_transfers_from_steps(steps), -_first_carpool_board_seconds(steps))
+        prev = best.get(key)
+        if prev is None or rank < prev[0]:
+            best[key] = (rank, steps)
+    return [v[1] for v in best.values()]
 
 
-def _finalize_journeys(journeys: list) -> list:
+def _finalize_journeys(journeys: list, settings: RuntimeSettings = DEFAULT_SETTINGS) -> list:
+    max_transfers = settings.max_transfers
     best_by_sig: dict = {}
     for steps in journeys:
         if not steps:
             continue
-        if _count_transfers_from_steps(steps) > CONFIG.MAX_TRANSFERS:
+        if max_transfers is not None and _count_transfers_from_steps(steps) > max_transfers:
             continue
         sig = _journey_signature(steps)
         dep = steps[0]["DepartureTime"]
@@ -556,16 +569,16 @@ def _finalize_journeys(journeys: list) -> list:
             best_by_sig[sig] = (dep, steps)
 
     unique = [v[1] for v in best_by_sig.values()]
-    plain = sorted([s for s in unique if not _has_carpool(s)], key=_journey_sort_key)
-    carpool = _select_best_carpool_journey([s for s in unique if _has_carpool(s)])
+    plain = [s for s in unique if not _has_carpool(s)]
+    carpool = _collapse_duplicate_carpool_rides([s for s in unique if _has_carpool(s)])
 
     combined = plain + carpool
     combined.sort(key=_journey_sort_key)
     return combined
 
 
-def _journey_is_acceptable(legs) -> bool:
-    if _count_transfers_raw(legs) > CONFIG.MAX_TRANSFERS:
+def _journey_is_acceptable(legs, settings: RuntimeSettings = DEFAULT_SETTINGS) -> bool:
+    if settings.max_transfers is not None and _count_transfers_raw(legs) > settings.max_transfers:
         return False
     for i in range(len(legs) - 1):
         if legs[i]["type"] != "transit" and legs[i + 1]["type"] != "transit":
@@ -575,7 +588,10 @@ def _journey_is_acceptable(legs) -> bool:
             duration = leg["arrival_time"] - leg["departure_time"]
             if duration < 0:
                 duration += CONFIG.SECONDS_PER_DAY
-            if duration > CONFIG.MAX_WALK_LEG_SEC:
+            # The cap is on a transfer walk between two stops. The access and
+            # egress legs are not in `legs` and are deliberately uncapped —
+            # a long one becomes a rideshare rather than disqualifying the trip.
+            if duration > settings.max_walk_leg_sec:
                 return False
     return True
 
@@ -607,31 +623,16 @@ async def get_status():
         "sync_in_progress": sync_in_progress,
         "last_sync_error": last_sync_error,
         "last_sync_finished_at": last_sync_finished_at,
-        "max_transfers": CONFIG.MAX_TRANSFERS,
-        "max_rounds": CONFIG.effective_max_rounds(),
-        "max_carpool_options": CONFIG.MAX_CARPOOL_JOURNEY_OPTIONS,
         "address_search_enabled": True,
-        "nearest_stops_k": CONFIG.NEAREST_STOPS_K,
-        "nearest_stops_max_radius_m": CONFIG.NEAREST_STOPS_MAX_RADIUS_M,
-        "nearest_stops_tiers_m": CONFIG.nearest_stops_tiers(),
-        "address_access_walk_max_m": CONFIG.ADDRESS_ACCESS_WALK_MAX_M,
-        "address_access_max_seeds": CONFIG.ADDRESS_ACCESS_MAX_SEEDS,
-        "node_fallback_enabled": CONFIG.NODE_FALLBACK_ENABLED,
-        "node_fallback_k": CONFIG.NODE_FALLBACK_K,
-        "node_fallback_walk_max_m": CONFIG.NODE_FALLBACK_WALK_MAX_M,
-        "node_fallback_max_seeds": CONFIG.NODE_FALLBACK_MAX_SEEDS,
-        "long_access_enabled": CONFIG.LONG_ACCESS_ENABLED,
-        "long_access_max_m": CONFIG.LONG_ACCESS_MAX_M,
-        "long_access_k": CONFIG.LONG_ACCESS_K,
-        "long_access_max_seeds": CONFIG.LONG_ACCESS_MAX_SEEDS,
-        "long_access_ride_threshold_m": CONFIG.LONG_ACCESS_RIDE_THRESHOLD_M,
-        "ondemand_ride_enabled": CONFIG.ONDEMAND_RIDE_ENABLED,
-        "ondemand_walk_threshold_sec": CONFIG.ONDEMAND_WALK_THRESHOLD_SEC,
-        "transfer_preference_buffer_sec": CONFIG.TRANSFER_PREFERENCE_BUFFER_SEC,
-        "early_stop_first_journey": CONFIG.EARLY_STOP_FIRST_JOURNEY,
-        "early_stop_extra_rounds": CONFIG.EARLY_STOP_EXTRA_ROUNDS,
         "places_enabled": geocoding.geocoding_available(),
-        "service_day_filter": CONFIG.SERVICE_DAY_FILTER,
+        # Search policy defaults. AZ3 overrides these per request from its
+        # Database Control page; these are what applies when nobody says.
+        "default_settings": DEFAULT_SETTINGS.as_dict(),
+        "access_radius_ladder_m": [int(r) for r in access_radius_ladder(DEFAULT_SETTINGS)],
+        # Safety valves, not tuning knobs.
+        "max_rounds_ceiling": CONFIG.MAX_ROUNDS_CEILING,
+        "max_departures_ceiling": CONFIG.MAX_DEPARTURES_CEILING,
+        "max_seeds_ceiling": CONFIG.MAX_SEEDS_CEILING,
     }
 
 
@@ -1040,14 +1041,19 @@ class RouteByCoordsBody(BaseModel):
     source: EndpointModel
     target: EndpointModel
     earliest_dep: Optional[str] = None  # "HH:MM" or "HH:MM:SS"
-    nearest_k: Optional[int] = None
-    nearest_radius_m: Optional[float] = None
     # Optional caller-supplied departure window (seconds). When provided (e.g. by
     # AZ3), RAPTOR uses [earliest_dep - window_before_sec, earliest_dep +
     # window_after_sec] instead of its own env-configured window, so external
     # callers can force an identical search window for fair comparisons.
     window_before_sec: Optional[int] = None
     window_after_sec: Optional[int] = None
+    # Search policy from AZ3's Database Control page (globalConfig.json). These
+    # used to live in RAPTOR's own .env as a second copy that drifted out of
+    # step with AZ3 — RAPTOR was searching 7.5 miles for a hub while AZ3
+    # believed it was searching 15. Sending them per request means there is one
+    # source of truth and a threshold change needs no RAPTOR restart. Anything
+    # omitted falls back to RAPTOR's defaults.
+    settings: Optional[dict] = None
 
 
 async def _run_query_raw(
@@ -1055,8 +1061,7 @@ async def _run_query_raw(
     dst: "EndPoint",
     *,
     earliest_dep: Optional[str],
-    nearest_k: Optional[int] = None,
-    nearest_radius_m: Optional[float] = None,
+    settings: Optional[RuntimeSettings] = None,
     window_before_sec: Optional[int] = None,
     window_after_sec: Optional[int] = None,
 ) -> dict:
@@ -1064,6 +1069,7 @@ async def _run_query_raw(
     Run the same RAPTOR query as ``POST /api/route-by-coords`` but return raw
     journeys (for AZ3 to map into its own trip format).
     """
+    settings = settings or DEFAULT_SETTINGS
     diagnostics: dict = {
         "source": (
             {"lat": src.lat, "lon": src.lon} if src.kind == "coords"
@@ -1076,12 +1082,8 @@ async def _run_query_raw(
     }
 
     try:
-        source_seeds = build_seeds(
-            src, router_instance, k=nearest_k, max_radius_m=nearest_radius_m
-        )
-        target_seeds = build_seeds(
-            dst, router_instance, k=nearest_k, max_radius_m=nearest_radius_m
-        )
+        source_seeds = build_seeds(src, router_instance, settings)
+        target_seeds = build_seeds(dst, router_instance, settings)
     except ValueError as exc:
         print(f"[query-raw] seed-building failed: {exc}")
         return {"journeys": [], "diagnostics": {**diagnostics, "reason": "seed_error", "error": str(exc)}}
@@ -1091,9 +1093,9 @@ async def _run_query_raw(
         # transit-desert case the long-access fallback exists for, so don't bail
         # here — let _search_with_node_fallback widen the radius and price the
         # access leg as a rideshare. Only give up when that is switched off.
+        # Not fatal: the escalating search widens the radius and prices a
+        # long access leg as a rideshare, which is the transit-desert case.
         print(f"[query-raw] empty seeds src={len(source_seeds)} tgt={len(target_seeds)}")
-        if not CONFIG.LONG_ACCESS_ENABLED:
-            return {"journeys": [], "diagnostics": {**diagnostics, "reason": "no_seeds"}}
 
     dep_seconds = None
     if earliest_dep:
@@ -1132,7 +1134,7 @@ async def _run_query_raw(
         result, source_seeds, target_seeds, fallback_used,
         source_ride_stop_ids, target_ride_stop_ids,
     ) = await _search_with_node_fallback(
-        src, dst, k=nearest_k, max_radius_m=nearest_radius_m,
+        src, dst, settings=settings,
         dep_seconds=dep_seconds,
         window_before_sec=window_before_sec, window_after_sec=window_after_sec,
         source_seeds=source_seeds, target_seeds=target_seeds,
@@ -1140,7 +1142,7 @@ async def _run_query_raw(
 
     result = await postprocess_address_destination_journeys(
         result, src, dst, source_seeds, target_seeds, router_instance.stops,
-        source_ride_stop_ids, target_ride_stop_ids,
+        source_ride_stop_ids, target_ride_stop_ids, settings,
     )
 
     journey_count = len(result.get("journeys", [])) if isinstance(result, dict) else 0
@@ -1152,6 +1154,7 @@ async def _run_query_raw(
     result["diagnostics"] = {
         **diagnostics,
         "journey_count": journey_count,
+        "settings": settings.as_dict(),
         "node_fallback_used": fallback_used,
         "long_access_used": bool(fallback_used.get("long_access")),
         "ride_access_stops": {
@@ -1188,8 +1191,7 @@ async def query_raw_post(body: RouteByCoordsBody):
     return await _run_query_raw(
         src, dst,
         earliest_dep=body.earliest_dep,
-        nearest_k=body.nearest_k,
-        nearest_radius_m=body.nearest_radius_m,
+        settings=RuntimeSettings.from_request(body.settings),
         window_before_sec=body.window_before_sec,
         window_after_sec=body.window_after_sec,
     )
@@ -1213,7 +1215,7 @@ def _endpoint_pin_coords(ep: EndPoint) -> Tuple[float, float, str]:
 
 async def _search_with_node_fallback(
     src: EndPoint, dst: EndPoint, *,
-    k: Optional[int], max_radius_m: Optional[float],
+    settings: RuntimeSettings,
     dep_seconds: Optional[int],
     window_before_sec: Optional[int] = None,
     window_after_sec: Optional[int] = None,
@@ -1221,123 +1223,117 @@ async def _search_with_node_fallback(
     target_seeds: Optional[dict] = None,
 ):
     """
-    Run the primary RAPTOR search (picked node seeded alone at walk-cost 0,
-    address pins seeded at their normal K-nearest set). If that yields zero
-    acceptable journeys and at least one side is a picked node, expand the
-    node side(s) to nearby stops (mirroring address mode's K-NN + route-
-    coverage technique, anchored at the node's own coordinates) and retry
-    once.
+    Search, widening the rider's access reach only as far as it takes to find
+    something.
 
-    Covers all four origin/destination combinations:
-      * addr<->addr: fallback condition never fires (no stop-kind side);
-        behaviour is unchanged.
-      * node<->node: either/both sides can fall back.
-      * addr<->node / node<->addr: only the node side is expanded; the
-        address side's seeds (already maximally expanded on the primary
-        attempt) are reused unchanged rather than recomputed.
+    One escalating loop replaces what used to be three bolted-together
+    fallbacks — normal seeds, a node-mode retry, then a long-access retry —
+    each with its own radius, K and seed cap. They differed only in how far
+    they looked, so they are now the same call at successive radii from
+    `access_radius_ladder()`.
 
-    Finally, if BOTH of those still produce nothing and at least one side is
-    an address pin, run the long-access fallback: re-seed the pin side(s) out
-    to CONFIG.LONG_ACCESS_MAX_M, pricing every seed past
-    CONFIG.LONG_ACCESS_RIDE_THRESHOLD_M as a DRIVE. That is what lets a pin in
-    a transit desert (San Ramon) reach a station 8 miles away by rideshare and
-    return the same journey AZ3's graph search finds, instead of no journey at
-    all. See build_long_access_seeds() for why the drive pricing is essential.
+    Attempt 1 is deliberately narrow: a picked node is seeded alone at zero
+    cost, so a rider standing at a stop is never told to walk somewhere else
+    when their own stop works. Each later attempt widens both sides, and past
+    the rider's ride threshold a seed is priced as a drive and flagged for AZ3
+    to offer as a rideshare — which is why the reach is not capped at walking
+    distance. Whatever is found first wins, so a wide search only happens when
+    a narrow one came back empty.
 
-    Returns (result, source_seeds, target_seeds, fallback_used) where
-    fallback_used is {"source": bool, "target": bool, "long_access": bool} and
-    the seed dicts are whichever attempt actually produced the result.
-    Also returns the stop ids whose access leg is a rideshare rather than a
-    walk, so post-processing measures them on the driving profile.
+    The last attempt runs exhaustively (no k+1 early stop): its widened target
+    seeds can put a far stop within reach on round 1 behind a very long egress
+    leg, and stopping there would hide the transfer that actually drops the
+    rider at the door.
 
-    `source_seeds`/`target_seeds` may be passed in already built (callers that
-    validated non-empty seeds before invoking this) to avoid recomputing the
-    same K-NN + route-coverage expansion twice per request.
+    Returns (result, source_seeds, target_seeds, attempts_used,
+             source_ride_stop_ids, target_ride_stop_ids).
     """
-    if source_seeds is None:
-        source_seeds = build_seeds(src, router_instance, k=k, max_radius_m=max_radius_m)
-    if target_seeds is None:
-        target_seeds = build_seeds(dst, router_instance, k=k, max_radius_m=max_radius_m)
-
-    result = await asyncio.to_thread(
-        router_instance.query_by_coords,
-        source_seeds, target_seeds, dep_seconds,
-        window_before_sec, window_after_sec,
-    )
-    acceptable = [j for j in result.get("journeys", []) if _journey_is_acceptable(j["legs"])]
-    fallback_used = {"source": False, "target": False}
-
-    if not acceptable and CONFIG.NODE_FALLBACK_ENABLED and (src.kind == "stop" or dst.kind == "stop"):
-        fb_source_seeds = (
-            build_node_fallback_seeds(src, router_instance) if src.kind == "stop" else source_seeds
-        )
-        fb_target_seeds = (
-            build_node_fallback_seeds(dst, router_instance) if dst.kind == "stop" else target_seeds
-        )
-        fb_result = await asyncio.to_thread(
-            router_instance.query_by_coords,
-            fb_source_seeds, fb_target_seeds, dep_seconds,
-            window_before_sec, window_after_sec,
-        )
-        fb_acceptable = [j for j in fb_result.get("journeys", []) if _journey_is_acceptable(j["legs"])]
-        if fb_acceptable:
-            print(
-                f"[node-fallback] primary seeds produced 0 journeys, "
-                f"fallback produced {len(fb_acceptable)} "
-                f"(src={src.kind}:{src.stop_id or ''} dst={dst.kind}:{dst.stop_id or ''})"
-            )
-            result = fb_result
-            source_seeds, target_seeds = fb_source_seeds, fb_target_seeds
-            acceptable = fb_acceptable
-            fallback_used = {"source": src.kind == "stop", "target": dst.kind == "stop"}
-
-    fallback_used["long_access"] = False
+    ladder = access_radius_ladder(settings)
+    fallback_used = {"source": False, "target": False, "long_access": False}
     source_ride_stop_ids: set = set()
     target_ride_stop_ids: set = set()
 
-    if not acceptable and CONFIG.LONG_ACCESS_ENABLED:
-        la_source_seeds, la_source_ride = build_long_access_seeds(
-            src, router_instance, source_seeds
-        )
-        la_target_seeds, la_target_ride = build_long_access_seeds(
-            dst, router_instance, target_seeds
-        )
-        widened = (
-            la_source_seeds != source_seeds or la_target_seeds != target_seeds
-        )
-        if widened:
-            # exhaustive=True: the widened target seeds can make a far stop
-            # reachable on round 1 behind a very long egress walk, and the
-            # default early-stop would then never scan round 2 — hiding the
-            # transfer that actually drops the rider at the door. This retry
-            # only runs when the normal search found nothing, so the extra
-            # rounds cost nothing on the happy path.
-            la_result = await asyncio.to_thread(
-                lambda: router_instance.query_by_coords(
-                    la_source_seeds, la_target_seeds, dep_seconds,
-                    window_before_sec, window_after_sec,
-                    exhaustive=True,
-                )
-            )
-            la_acceptable = [
-                j for j in la_result.get("journeys", [])
-                if _journey_is_acceptable(j["legs"])
-            ]
-            if la_acceptable:
-                print(
-                    f"[long-access] normal seeds produced 0 journeys, "
-                    f"long-access produced {len(la_acceptable)} "
-                    f"(ride-access seeds src={len(la_source_ride)} tgt={len(la_target_ride)})"
-                )
-                result = la_result
-                source_seeds, target_seeds = la_source_seeds, la_target_seeds
-                source_ride_stop_ids, target_ride_stop_ids = la_source_ride, la_target_ride
-                fallback_used["long_access"] = True
+    # Attempt 1 — as picked. A node stays a node; a pin gets its local seeds.
+    if source_seeds is None:
+        source_seeds = build_seeds(src, router_instance, settings)
+    if target_seeds is None:
+        target_seeds = build_seeds(dst, router_instance, settings)
 
-    return (
-        result, source_seeds, target_seeds, fallback_used,
-        source_ride_stop_ids, target_ride_stop_ids,
-    )
+    result = {"journeys": []}
+    acceptable: list = []
+
+    if source_seeds and target_seeds:
+        result = await asyncio.to_thread(
+            router_instance.query_by_coords,
+            source_seeds, target_seeds, dep_seconds,
+            window_before_sec, window_after_sec,
+            0, None, False, settings,
+        )
+        acceptable = [
+            j for j in result.get("journeys", [])
+            if _journey_is_acceptable(j["legs"], settings)
+        ]
+
+    if acceptable:
+        return (result, source_seeds, target_seeds, fallback_used,
+                source_ride_stop_ids, target_ride_stop_ids)
+
+    # Attempts 2..n — widen both sides one rung at a time.
+    for rung, radius_m in enumerate(ladder, start=1):
+        is_last = rung == len(ladder)
+        try:
+            wide_source, src_ride = build_access_seeds(src, router_instance, settings, radius_m)
+            wide_target, tgt_ride = build_access_seeds(dst, router_instance, settings, radius_m)
+        except ValueError as exc:
+            print(f"[search] seed expansion failed at {int(radius_m)}m: {exc}")
+            break
+
+        # Never lose ground: the narrower attempt's seeds stay in at their own
+        # (cheaper) cost, so a wider retry can only ever add journeys.
+        for sid, cost in (source_seeds or {}).items():
+            if sid not in wide_source or int(cost) < wide_source[sid]:
+                wide_source[sid] = int(cost)
+                src_ride.discard(sid)
+        for sid, cost in (target_seeds or {}).items():
+            if sid not in wide_target or int(cost) < wide_target[sid]:
+                wide_target[sid] = int(cost)
+                tgt_ride.discard(sid)
+
+        if wide_source == source_seeds and wide_target == target_seeds and not is_last:
+            continue  # this rung adds nothing; save the search
+
+        wide_result = await asyncio.to_thread(
+            router_instance.query_by_coords,
+            wide_source, wide_target, dep_seconds,
+            window_before_sec, window_after_sec,
+            0, None, is_last, settings,
+        )
+        wide_acceptable = [
+            j for j in wide_result.get("journeys", [])
+            if _journey_is_acceptable(j["legs"], settings)
+        ]
+        if wide_acceptable:
+            print(
+                f"[search] radius {int(radius_m)}m produced {len(wide_acceptable)} "
+                f"journeys (src={src.kind}:{src.stop_id or ''} "
+                f"dst={dst.kind}:{dst.stop_id or ''})"
+            )
+            fallback_used = {
+                "source": True,
+                "target": True,
+                "long_access": bool(src_ride or tgt_ride),
+                "radius_m": int(radius_m),
+            }
+            return (wide_result, wide_source, wide_target, fallback_used,
+                    src_ride, tgt_ride)
+
+        # Carry the widened seeds forward so the next rung builds on them.
+        result = wide_result
+        source_seeds, target_seeds = wide_source, wide_target
+        source_ride_stop_ids, target_ride_stop_ids = src_ride, tgt_ride
+
+    return (result, source_seeds, target_seeds, fallback_used,
+            source_ride_stop_ids, target_ride_stop_ids)
 
 
 @app.post("/api/route-by-coords")
@@ -1355,30 +1351,16 @@ async def route_by_coords(body: RouteByCoordsBody):
         return JSONResponse({"error": "Source and destination are the same stop"},
                             status_code=400)
 
-    # Build per-endpoint seed dicts (single stop or K nearest stops), with an
-    # automatic fallback to nearby stops when a picked node has no service.
+    settings = RuntimeSettings.from_request(body.settings)
+
+    # First-attempt seeds. Empty ones are not fatal: the escalating search
+    # widens the radius and prices a long access leg as a rideshare, which is
+    # exactly the transit-desert case.
     try:
-        source_seeds = build_seeds(src, router_instance,
-                                   k=body.nearest_k, max_radius_m=body.nearest_radius_m)
-        target_seeds = build_seeds(dst, router_instance,
-                                   k=body.nearest_k, max_radius_m=body.nearest_radius_m)
+        source_seeds = build_seeds(src, router_instance, settings)
+        target_seeds = build_seeds(dst, router_instance, settings)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-
-    # Empty seeds are not fatal while the long-access fallback is enabled: it
-    # widens the radius and prices the access leg as a rideshare (see
-    # build_long_access_seeds). Only refuse outright when it is switched off.
-    if not CONFIG.LONG_ACCESS_ENABLED:
-        if not source_seeds:
-            return JSONResponse({
-                "error": "No transit stops within walking distance of source. "
-                         "Try widening nearest_radius_m or picking a different pin."
-            }, status_code=400)
-        if not target_seeds:
-            return JSONResponse({
-                "error": "No transit stops within walking distance of destination. "
-                         "Try widening nearest_radius_m or picking a different pin."
-            }, status_code=400)
 
     dep_seconds = _parse_hms(body.earliest_dep) if body.earliest_dep else None
 
@@ -1386,14 +1368,14 @@ async def route_by_coords(body: RouteByCoordsBody):
         result, source_seeds, target_seeds, fallback_used,
         source_ride_stop_ids, target_ride_stop_ids,
     ) = await _search_with_node_fallback(
-        src, dst, k=body.nearest_k, max_radius_m=body.nearest_radius_m,
+        src, dst, settings=settings,
         dep_seconds=dep_seconds,
         source_seeds=source_seeds, target_seeds=target_seeds,
     )
 
     result = await postprocess_address_destination_journeys(
         result, src, dst, source_seeds, target_seeds, stops_cache,
-        source_ride_stop_ids, target_ride_stop_ids,
+        source_ride_stop_ids, target_ride_stop_ids, settings,
     )
 
     src_lat, src_lon, src_label = _endpoint_pin_coords(src)
@@ -1408,7 +1390,7 @@ async def route_by_coords(body: RouteByCoordsBody):
     formatted: List[list] = []
     for journey, meta in zip(result["journeys"], journey_meta):
         legs = journey["legs"]
-        if not _journey_is_acceptable(legs):
+        if not _journey_is_acceptable(legs, settings):
             continue
         steps = []
         for leg in legs:
@@ -1494,7 +1476,7 @@ async def route_by_coords(body: RouteByCoordsBody):
             "stop_id": dst.stop_id,
         },
         "node_fallback_used": fallback_used,
-        "journeys": _finalize_journeys(formatted),
+        "journeys": _finalize_journeys(formatted, settings),
     }
 
 

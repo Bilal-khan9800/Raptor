@@ -1,38 +1,48 @@
 """
-High-performance in-memory RAPTOR / Range-RAPTOR transit router.
+High-performance in-memory RAPTOR transit router.
+
+The schedule always comes from AZ3's PostgreSQL (see db_loader.py). The GTFS
+text-file loader that used to live here was unreachable — `use_postgresql()`
+returned a literal True — and has been removed along with the settings that
+only steered it.
 
 Key properties:
-  * Range RAPTOR: a single incremental sweep over all departures in the window,
-    replacing up to 100 independent full RAPTOR runs spread across a process pool.
-  * Zero database / IPC on the hot path. All GTFS lives in compact in-memory
-    indexes (stop -> routes, route -> ordered stops, route/pos -> sorted trips).
-  * Service-day filtering (calendar.txt + calendar_dates.txt) with weekday-aware
-    auto-snap for stale feeds.
-  * Multi-source seeding: walk from an arbitrary lat/lon (an address pin) to
-    K nearest stops in one RAPTOR pass instead of K independent searches.
+  * Round-based scan: round k holds the best arrival reachable with exactly k
+    vehicle boardings, so the round number IS the transfer count.
+  * Per-query label reuse: arrival / best / parent arrays are allocated once
+    per query and reset by touched-index list between departures, instead of
+    rebuilding a (rounds x stops) table for every departure in the window.
+  * A*-style admissible pruning: a stop is skipped when even a straight-line
+    trip at ASTAR_MAX_SPEED_MPS could not beat the best known arrival. The
+    bound is the MINIMUM over target seeds, which is what makes it admissible
+    when the destination is an address with many seed stops.
   * Early Pruning (Rohovyi/Abuaisha/Walsh, WCTR 2026): footpaths are pre-sorted
-    by duration and relaxation terminates as soon as a candidate cannot beat the
-    best-known target arrival. Up to ~57% reduction on dense transfer graphs.
+    by duration and relaxation breaks as soon as a candidate cannot beat the
+    best-known target arrival.
+  * k+1 rounds: the scan stops one round past the shallowest journey found, so
+    a one-transfer alternative to a direct trip is still discovered (it may
+    involve far less walking) without paying for a full-depth sweep.
   * Array-indexed labels: stops are reassigned dense integer ids and arrival /
     best / parent live in plain lists. Lookups are O(1) without hashing strings.
-  * Single process: no per-worker duplication of the (multi-GB) GTFS data.
 
-All tunables come from `config.CONFIG`.
+Deployment facts and physics come from `config.CONFIG`; search policy comes
+from a per-request `RuntimeSettings` (AZ3 owns those values).
 """
 
 from __future__ import annotations
 
-import csv
 import math
-import os
 from bisect import bisect_left, bisect_right
 from collections import defaultdict, OrderedDict
-from datetime import date, datetime, timedelta
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from config import CALIF_TZ, CONFIG
+from config import CONFIG, DEFAULT_SETTINGS, RuntimeSettings
 
 INF = float("inf")
+
+# Spatial-grid cell size for coordinate lookups. A property of how the ring
+# expansion works, not a tunable: fine cells let it terminate early.
+_GRID_CELL_M = 1000.0
 
 
 # --------------------------------------------------------------------------- #
@@ -40,7 +50,7 @@ INF = float("inf")
 # --------------------------------------------------------------------------- #
 class TransitStop:
     __slots__ = ("stop_id", "name", "lat", "lon", "agency_id", "system_node_id",
-                 "footpaths", "idx", "rider_transit_time_sec")
+                 "footpaths", "footpath_idx", "idx", "rider_transit_time_sec")
 
     def __init__(self, stop_id, name, lat, lon, agency_id, system_node_id=None,
                  rider_transit_time_sec: int = 0):
@@ -52,6 +62,10 @@ class TransitStop:
         self.system_node_id = system_node_id
         # Sorted by walk_seconds (ascending) so Early Pruning can break out fast.
         self.footpaths: List[Tuple[str, int]] = []  # (to_stop_id, walk_seconds)
+        # Same list with the neighbour's dense index already resolved, built
+        # once by the router. The relaxation loop runs on this: looking the
+        # stop id up again on every visit cost more than the relaxation did.
+        self.footpath_idx: List[Tuple[int, int]] = []
         self.idx: int = -1  # dense integer id, assigned in RaptorRouter.__init__
         # Seconds a rider needs to get from the platform/entrance to actually
         # board a vehicle here, or from alighting to fully exit. Mirrors AZ3's
@@ -101,250 +115,6 @@ def haversine(lat1, lon1, lat2, lon2):
 
 def haversine_m(lat1, lon1, lat2, lon2):
     return haversine(lat1, lon1, lat2, lon2) * 1000.0
-
-
-def _time_to_seconds(value: str) -> int:
-    if not value:
-        return 0
-    parts = value.split(":")
-    h = int(parts[0])
-    m = int(parts[1]) if len(parts) > 1 else 0
-    s = int(parts[2]) if len(parts) > 2 else 0
-    return h * 3600 + m * 60 + s
-
-
-# --------------------------------------------------------------------------- #
-# Service-day filtering
-# --------------------------------------------------------------------------- #
-def _parse_gtfs_date(value: str) -> Optional[date]:
-    value = (value or "").strip()
-    if len(value) != 8 or not value.isdigit():
-        return None
-    return date(int(value[:4]), int(value[4:6]), int(value[6:8]))
-
-
-def _resolve_service_date(op_path: str, target: date) -> date:
-    calendar_file = os.path.join(op_path, "calendar.txt")
-    if not (CONFIG.AUTO_SNAP_SERVICE_DATE and os.path.exists(calendar_file)):
-        return target
-
-    min_start: Optional[date] = None
-    max_end: Optional[date] = None
-    with open(calendar_file, encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            s = _parse_gtfs_date(row.get("start_date", ""))
-            e = _parse_gtfs_date(row.get("end_date", ""))
-            if s and (min_start is None or s < min_start):
-                min_start = s
-            if e and (max_end is None or e > max_end):
-                max_end = e
-
-    if min_start is None or max_end is None:
-        return target
-    if min_start <= target <= max_end:
-        return target
-
-    candidate = max_end
-    for _ in range(7):
-        if candidate.weekday() == target.weekday() and candidate >= min_start:
-            return candidate
-        candidate -= timedelta(days=1)
-    return max_end
-
-
-_WEEKDAY_COLUMNS = ("monday", "tuesday", "wednesday", "thursday",
-                    "friday", "saturday", "sunday")
-
-
-def _active_service_ids(op_path: str, target: date) -> Optional[set]:
-    calendar_file = os.path.join(op_path, "calendar.txt")
-    dates_file = os.path.join(op_path, "calendar_dates.txt")
-    if not os.path.exists(calendar_file) and not os.path.exists(dates_file):
-        return None
-
-    target_str = target.strftime("%Y%m%d")
-    weekday_col = _WEEKDAY_COLUMNS[target.weekday()]
-    active: set = set()
-
-    if os.path.exists(calendar_file):
-        with open(calendar_file, encoding="utf-8-sig") as fh:
-            for row in csv.DictReader(fh):
-                start = _parse_gtfs_date(row.get("start_date", ""))
-                end = _parse_gtfs_date(row.get("end_date", ""))
-                if start and end and start <= target <= end and row.get(weekday_col) == "1":
-                    active.add(row["service_id"])
-
-    if os.path.exists(dates_file):
-        with open(dates_file, encoding="utf-8-sig") as fh:
-            for row in csv.DictReader(fh):
-                if row.get("date") != target_str:
-                    continue
-                sid = row.get("service_id")
-                exc = row.get("exception_type")
-                if exc == "1":
-                    active.add(sid)
-                elif exc == "2":
-                    active.discard(sid)
-
-    return active
-
-
-# --------------------------------------------------------------------------- #
-# GTFS loading
-# --------------------------------------------------------------------------- #
-def load_all_data(data_dir: str):
-    stops_dict: Dict[str, TransitStop] = {}
-    routes_base: Dict[str, dict] = {}
-    trips_dict: Dict[str, TransitTrip] = {}
-    shapes_dict: Dict[str, list] = {}
-
-    target_base = CONFIG.today_california()
-
-    print(f"[load] GTFS service date (California): {target_base.isoformat()} "
-          f"({'explicit override' if CONFIG.SERVICE_DATE else 'today'})")
-
-    for operator in sorted(os.listdir(data_dir)):
-        op_path = os.path.join(data_dir, operator)
-        if not os.path.isdir(op_path):
-            continue
-
-        active_services: Optional[set] = None
-        if CONFIG.SERVICE_DAY_FILTER:
-            resolved = _resolve_service_date(op_path, target_base)
-            active_services = _active_service_ids(op_path, resolved)
-            if active_services is not None:
-                print(f"[load] {operator}: service date {resolved} -> {len(active_services)} active service(s)")
-            if active_services is not None and len(active_services) == 0:
-                print(f"[load] {operator}: no active services for {resolved}; keeping all.")
-                active_services = None
-
-        _read_stops(op_path, operator, stops_dict)
-        _read_routes(op_path, operator, routes_base)
-        _read_shapes(op_path, operator, shapes_dict)
-        kept_trip_ids = _read_trips(op_path, operator, trips_dict, active_services)
-        _read_stop_times(op_path, operator, trips_dict, kept_trip_ids)
-
-    empty = [tid for tid, t in trips_dict.items() if not t.departure_times]
-    for tid in empty:
-        del trips_dict[tid]
-
-    final_routes = _build_routes_from_patterns(trips_dict, routes_base)
-    _compute_footpaths(stops_dict)
-
-    print(f"[load] stops={len(stops_dict)} routes={len(final_routes)} trips={len(trips_dict)}")
-    return stops_dict, final_routes, trips_dict, shapes_dict
-
-
-def _read_stops(op_path, operator, stops_dict):
-    path = os.path.join(op_path, "stops.txt")
-    if not os.path.exists(path):
-        return
-    with open(path, encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            try:
-                sid = f"{operator}:{row['stop_id']}"
-                stops_dict[sid] = TransitStop(
-                    sid, row.get("stop_name", sid),
-                    float(row["stop_lat"]), float(row["stop_lon"]), operator)
-            except (KeyError, ValueError):
-                continue
-
-
-def _read_routes(op_path, operator, routes_base):
-    path = os.path.join(op_path, "routes.txt")
-    if not os.path.exists(path):
-        return
-    with open(path, encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            rid = f"{operator}:{row['route_id']}"
-            name = row.get("route_short_name") or row.get("route_long_name") or rid
-            routes_base[rid] = {"name": name, "agency": operator}
-
-
-def _read_shapes(op_path, operator, shapes_dict):
-    path = os.path.join(op_path, "shapes.txt")
-    if not os.path.exists(path):
-        return
-    temp = defaultdict(list)
-    with open(path, encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            try:
-                shape_id = f"{operator}:{row['shape_id']}"
-                temp[shape_id].append((
-                    float(row["shape_pt_lat"]),
-                    float(row["shape_pt_lon"]),
-                    int(row["shape_pt_sequence"]),
-                ))
-            except (KeyError, ValueError):
-                continue
-    for sid, pts in temp.items():
-        pts.sort(key=lambda x: x[2])
-        shapes_dict[sid] = [(p[0], p[1]) for p in pts]
-
-
-def _read_trips(op_path, operator, trips_dict, active_services) -> set:
-    path = os.path.join(op_path, "trips.txt")
-    kept = set()
-    if not os.path.exists(path):
-        return kept
-    with open(path, encoding="utf-8-sig") as fh:
-        for row in csv.DictReader(fh):
-            service_id = row.get("service_id")
-            if active_services is not None and service_id not in active_services:
-                continue
-            tid = f"{operator}:{row['trip_id']}"
-            trip = TransitTrip(tid, f"{operator}:{row['route_id']}", service_id)
-            if row.get("shape_id"):
-                trip.shape_id = f"{operator}:{row['shape_id']}"
-            trips_dict[tid] = trip
-            kept.add(tid)
-    return kept
-
-
-def _read_stop_times(op_path, operator, trips_dict, kept_trip_ids):
-    path = os.path.join(op_path, "stop_times.txt")
-    if not os.path.exists(path):
-        return
-
-    grouped = defaultdict(list)
-    with open(path, encoding="utf-8-sig", newline="") as fh:
-        reader = csv.reader(fh)
-        header = next(reader, None)
-        if not header:
-            return
-        idx = {name: i for i, name in enumerate(header)}
-        i_trip = idx.get("trip_id")
-        i_arr = idx.get("arrival_time")
-        i_dep = idx.get("departure_time")
-        i_stop = idx.get("stop_id")
-        i_seq = idx.get("stop_sequence")
-        if None in (i_trip, i_arr, i_dep, i_stop, i_seq):
-            return
-
-        for parts in reader:
-            if len(parts) <= i_seq:
-                continue
-            raw_tid = parts[i_trip]
-            tid = f"{operator}:{raw_tid}"
-            if tid not in kept_trip_ids:
-                continue
-            try:
-                seq = int(parts[i_seq])
-            except ValueError:
-                continue
-            grouped[tid].append((
-                seq,
-                f"{operator}:{parts[i_stop]}",
-                _time_to_seconds(parts[i_arr]),
-                _time_to_seconds(parts[i_dep]),
-            ))
-
-    for tid, rows in grouped.items():
-        rows.sort(key=lambda r: r[0])
-        trip = trips_dict[tid]
-        trip.stop_sequence = [r[1] for r in rows]
-        trip.arrival_times = [r[2] for r in rows]
-        trip.departure_times = [r[3] for r in rows]
 
 
 def _build_routes_from_patterns(trips_dict, routes_base):
@@ -412,27 +182,48 @@ def _compute_footpaths_from_system_nodes(
         stop.footpaths.sort(key=lambda x: x[1])
 
 
-def _compute_footpaths(stops_dict):
-    """Build short walking transfers using a spatial grid. Sorted ascending by walk_seconds (Early Pruning prerequisite)."""
-    max_dist_km = CONFIG.MAX_WALK_DISTANCE_M / 1000.0
-    cell = max(CONFIG.MAX_WALK_DISTANCE_M / 111000.0, 1e-4)
-    grid, cell = build_spatial_grid(stops_dict, cell)
-    walk_speed = CONFIG.WALK_SPEED_MPS
+# --------------------------------------------------------------------------- #
+# Per-query label storage
+# --------------------------------------------------------------------------- #
+class _SearchState:
+    """
+    Arrival / best / parent labels, allocated once per query and reused for
+    every departure in it.
 
-    for stop in stops_dict.values():
-        gx = int(stop.lat / cell)
-        gy = int(stop.lon / cell)
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for other in grid.get((gx + dx, gy + dy), ()):
-                    if other.stop_id == stop.stop_id:
-                        continue
-                    dist_km = haversine(stop.lat, stop.lon, other.lat, other.lon)
-                    if dist_km <= max_dist_km:
-                        walk_time = int((dist_km * 1000.0) / walk_speed)
-                        stop.footpaths.append((other.stop_id, walk_time))
-        # PRE-SORT by walk_seconds — required for the Early Pruning loop break.
-        stop.footpaths.sort(key=lambda x: x[1])
+    A query sweeps up to a few hundred departure instants, and each one needs a
+    clean (rounds x stops) label table. Rebuilding that table per departure cost
+    more than the search itself: at 17k stops and 12 rounds it is ~200k list
+    slots allocated before a single route is scanned, times every departure.
+
+    Instead the tables live here and each departure records which indices it
+    wrote. Resetting means walking those indices back to INF — proportional to
+    the work actually done, not to the size of the network.
+    """
+
+    __slots__ = ("n_stops", "max_rounds", "arrival", "best", "parent",
+                 "touched", "touched_best")
+
+    def __init__(self, n_stops: int, max_rounds: int):
+        self.n_stops = n_stops
+        self.max_rounds = max_rounds
+        self.arrival: List[List[float]] = [[INF] * n_stops for _ in range(max_rounds + 1)]
+        self.best: List[float] = [INF] * n_stops
+        self.parent: List[dict] = [dict() for _ in range(max_rounds + 1)]
+        self.touched: List[List[int]] = [[] for _ in range(max_rounds + 1)]
+        self.touched_best: List[int] = []
+
+    def reset(self) -> None:
+        for k, written in enumerate(self.touched):
+            if written:
+                arr = self.arrival[k]
+                for idx in written:
+                    arr[idx] = INF
+                written.clear()
+            self.parent[k].clear()
+        best = self.best
+        for idx in self.touched_best:
+            best[idx] = INF
+        self.touched_best.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -456,13 +247,19 @@ class RaptorRouter:
         # Pre-cache integer stop indices per route position so the hot loop
         # never hashes a stop_id string.
         self.route_stop_idx_seq: Dict[str, List[int]] = self._build_route_stop_idx_seq()
+        self._build_footpath_indices()
 
         # Spatial grid for fast (lat, lon) -> nearest-stops queries (address mode).
-        self._coord_grid_cell_deg = max(
-            CONFIG.NEAREST_STOPS_MAX_RADIUS_M / 111000.0, 1e-4
-        )
+        # 1 km cells: the ring expansion in nearest_stops() stops as soon as the
+        # K-th candidate is provably closest, so fine cells mean it can stop
+        # early. The old cell was sized from the maximum search radius (~40 km),
+        # which put most of the network in a single cell and made every
+        # "nearby stops" lookup a full scan.
+        self._coord_grid_cell_deg = _GRID_CELL_M / 111000.0
         self._coord_grid, _ = build_spatial_grid(stops_dict, self._coord_grid_cell_deg)
 
+        # Reusable per-query label storage (see _SearchState).
+        self._search_state: Optional[_SearchState] = None
         self._query_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
         print(f"[router] ready. {len(self.stops)} stops, "
               f"{len(self.routes)} routes, {len(self.trips)} trips.")
@@ -493,6 +290,15 @@ class RaptorRouter:
 
     def stop_id_for_idx(self, idx: int) -> str:
         return self._idx_to_stop_id[idx]
+
+    def _build_footpath_indices(self) -> None:
+        """Resolve every footpath's destination to its dense index, once."""
+        for stop in self.stops.values():
+            stop.footpath_idx = [
+                (self._ensure_stop_idx(to_sid), walk_s)
+                for to_sid, walk_s in stop.footpaths
+                if to_sid in self.stops
+            ]
 
     # ----- index construction ----- #
     def _build_stop_to_routes(self):
@@ -710,49 +516,18 @@ class RaptorRouter:
         out.sort(key=lambda x: x[1])
         return out
 
-    def nearest_stops_progressive(self, lat: float, lon: float, k: int,
-                                  tiers_m) -> List[Tuple[str, float, float]]:
-        """
-        Tiered nearest-stop search. Calls nearest_stops() with each tier
-        radius in turn and returns the first tier that produces >= k stops.
-        If no tier reaches k, returns the largest non-empty result (which
-        will be at most max(tiers_m) wide). Lets dense urban queries finish
-        in microseconds while still letting rural pins reach distant
-        stations on a second / third pass.
-        """
-        last: List[Tuple[str, float, float]] = []
-        for radius in tiers_m:
-            result = self.nearest_stops(lat, lon, k, radius)
-            if result:
-                last = result
-            if len(result) >= k:
-                return result
-        return last
-
     # ----- public query (single source -> single target) ----- #
     def query_range(self, source_stop_id, target_stop_id,
                     departure_time_seconds=None, window_after=None, window_before=None,
-                    min_transfers: int = 0, max_transfers: Optional[int] = None):
+                    min_transfers: int = 0, max_transfers: Optional[int] = None,
+                    settings: Optional[RuntimeSettings] = None):
         if source_stop_id not in self.stops or target_stop_id not in self.stops:
             return {"journeys": []}
 
-        if departure_time_seconds is None and window_before is None and window_after is None:
-            win_start, win_end = CONFIG.window_bounds()
-            seed = win_start
-            user_requested_dep = None
-        elif window_before is not None or window_after is not None:
-            dep = (CONFIG.departure_seconds() if departure_time_seconds is None
-                   else int(departure_time_seconds))
-            before = CONFIG.TIME_WINDOW_BEFORE_SEC if window_before is None else window_before
-            after = CONFIG.TIME_WINDOW_AFTER_SEC if window_after is None else window_after
-            win_start = dep - before
-            win_end = dep + after
-            seed = dep
-            user_requested_dep = dep
-        else:
-            win_start, win_end = CONFIG.window_bounds(departure_time_seconds)
-            seed = win_start
-            user_requested_dep = departure_time_seconds
+        settings = settings or DEFAULT_SETTINGS
+        win_start, win_end, user_requested_dep, seed = self._resolve_window(
+            departure_time_seconds, window_before, window_after
+        )
 
         cache_key = None
         if CONFIG.QUERY_CACHE_ENABLED:
@@ -765,15 +540,15 @@ class RaptorRouter:
                     return payload
                 del self._query_cache[cache_key]
 
-        # Source seed = source itself + all reachable stops via footpath (walk 0
-        # for source, walk_time for neighbours).
+        # Source seed = source itself + every stop reachable by footpath.
         source_seeds: Dict[str, int] = {source_stop_id: 0}
         for to_sid, walk_s in self.stops[source_stop_id].footpaths:
             source_seeds[to_sid] = min(source_seeds.get(to_sid, INF), walk_s)
         target_seeds: Dict[str, int] = {target_stop_id: 0}
 
         departures = self._collect_departures(
-            source_seeds, win_start, win_end, user_requested_dep_sec=user_requested_dep
+            source_seeds, win_start, win_end, settings,
+            user_requested_dep_sec=user_requested_dep,
         )
         if not departures:
             departures = [seed]
@@ -784,6 +559,7 @@ class RaptorRouter:
             departures=departures,
             win_start=win_start,
             win_end=win_end,
+            settings=settings,
             min_transfers=min_transfers,
             max_transfers=max_transfers,
             user_requested_dep_sec=user_requested_dep,
@@ -805,30 +581,31 @@ class RaptorRouter:
                         window_after: Optional[int] = None,
                         min_transfers: int = 0,
                         max_transfers: Optional[int] = None,
-                        exhaustive: bool = False):
+                        exhaustive: bool = False,
+                        settings: Optional[RuntimeSettings] = None):
         """
         Coordinate-aware RAPTOR.
 
-        source_seeds: {stop_id: walk_seconds_from_pin_to_stop}
-        target_seeds: {stop_id: walk_seconds_from_stop_to_pin}
+        source_seeds: {stop_id: access_seconds_from_pin_to_stop}
+        target_seeds: {stop_id: egress_seconds_from_stop_to_pin}
 
         Both 'pure-node' (single-entry dict with value 0) and 'pure-address'
-        (dict of K nearest stops) seeds funnel through here, so all four cases
-        (node->node, node->addr, addr->node, addr->addr) share one code path.
+        (dict of many nearby stops) seeds funnel through here, so all four
+        cases (node->node, node->addr, addr->node, addr->addr) share one path.
 
-        `exhaustive=True` disables EARLY_STOP_FIRST_JOURNEY for this query, so
-        every round is scanned even after a target seed has been reached. The
-        long-access fallback needs it: its widened target seeds can put a far
-        stop within reach on round 1 via a 77-minute egress walk, and early
-        stop would then never scan round 2 — hiding the transfer that actually
-        drops the rider at the door 38 minutes sooner.
+        `exhaustive=True` disables the k+1 round stop for this query, scanning
+        every round up to the ceiling. The long-access fallback needs it: its
+        widened target seeds can put a far stop within reach on round 1 behind
+        a very long egress leg, and stopping early would hide the transfer that
+        actually drops the rider at the door.
 
-        Returns the same shape as query_range. The route reconstruction emits
-        legs between actual stops; the caller is responsible for prepending /
-        appending walking legs from the pin to the first/last stop.
+        Returns legs between real stops; the caller prepends/appends the
+        walking (or rideshare) legs from the pin to the first/last stop.
         """
         if not source_seeds or not target_seeds:
             return {"journeys": []}
+
+        settings = settings or DEFAULT_SETTINGS
 
         # Drop unknown stops defensively.
         source_seeds = {sid: int(w) for sid, w in source_seeds.items() if sid in self.stops}
@@ -836,62 +613,75 @@ class RaptorRouter:
         if not source_seeds or not target_seeds:
             return {"journeys": []}
 
-        user_requested_dep = None
-        if departure_time_seconds is None and window_before is None and window_after is None:
-            win_start, win_end = CONFIG.window_bounds()
-            seed = win_start
-        elif window_before is not None or window_after is not None:
-            dep = (CONFIG.departure_seconds() if departure_time_seconds is None
-                   else int(departure_time_seconds))
-            before = CONFIG.TIME_WINDOW_BEFORE_SEC if window_before is None else int(window_before)
-            after = CONFIG.TIME_WINDOW_AFTER_SEC if window_after is None else int(window_after)
-            win_start = dep - before
-            win_end = dep + after
-            seed = dep
-            user_requested_dep = dep
-        else:
-            win_start, win_end = CONFIG.window_bounds(departure_time_seconds)
-            seed = win_start
-            user_requested_dep = departure_time_seconds
+        win_start, win_end, user_requested_dep, seed = self._resolve_window(
+            departure_time_seconds, window_before, window_after
+        )
 
         departures = self._collect_departures(
-            source_seeds, win_start, win_end, user_requested_dep_sec=user_requested_dep
+            source_seeds, win_start, win_end, settings,
+            user_requested_dep_sec=user_requested_dep,
         )
         if not departures:
             departures = [seed]
+
         return self._run_profile(
             source_seeds=source_seeds,
             target_seeds=target_seeds,
             departures=departures,
             win_start=win_start,
             win_end=win_end,
+            settings=settings,
             min_transfers=min_transfers,
             max_transfers=max_transfers,
             user_requested_dep_sec=user_requested_dep,
             exhaustive=exhaustive,
         )
 
+    # ----- window resolution ----- #
+    @staticmethod
+    def _resolve_window(departure_time_seconds, window_before, window_after):
+        """
+        (win_start, win_end, user_requested_dep, fallback_seed).
+
+        A caller-supplied window (AZ3 always sends one) wins over anything in
+        the env. `user_requested_dep` is the exact instant the rider asked to
+        leave, which carpool boarding and the window filter both key off.
+        """
+        if departure_time_seconds is None and window_before is None and window_after is None:
+            win_start, win_end = CONFIG.window_bounds()
+            return win_start, win_end, None, win_start
+
+        if window_before is not None or window_after is not None:
+            dep = (CONFIG.departure_seconds() if departure_time_seconds is None
+                   else int(departure_time_seconds))
+            before = CONFIG.TIME_WINDOW_BEFORE_SEC if window_before is None else int(window_before)
+            after = CONFIG.TIME_WINDOW_AFTER_SEC if window_after is None else int(window_after)
+            return dep - before, dep + after, dep, dep
+
+        win_start, win_end = CONFIG.window_bounds(departure_time_seconds)
+        return win_start, win_end, departure_time_seconds, win_start
+
     # ----- departure enumeration (time-window pre-filter) ----- #
     def _collect_departures(self, source_seeds: Dict[str, int],
                             win_start: int, win_end: int,
+                            settings: RuntimeSettings,
                             user_requested_dep_sec: Optional[int] = None) -> List[int]:
         deps = set()
-        carpool_max_wait = CONFIG.CARPOOL_MAX_WAIT_SEC
+        carpool_max_wait = settings.carpool_max_wait_sec
         routes = self.routes
 
         # Always sweep the caller's exact requested departure when it falls in
-        # the window — required for late carpool boarding (ride at 12:05,
-        # user searches 12:08).
+        # the window — required for late carpool boarding (ride at 12:05, user
+        # searches 12:08).
         if user_requested_dep_sec is not None:
             if win_start <= int(user_requested_dep_sec) <= win_end:
                 deps.add(int(user_requested_dep_sec))
 
-        # For each seed stop, find every route departure inside the window
-        # and translate it back to an effective source departure time
-        # (subtract the walk leading to that stop AND the rider transit time
-        # needed to actually board once there — otherwise a candidate
-        # departure could be enumerated that the hot-loop boarding check in
-        # `_run_range_raptor` would then reject, silently losing journeys).
+        # For each seed stop, translate every route departure inside the window
+        # back into an effective origin departure: subtract the access leg AND
+        # the rider transit time needed to actually board once there. Skipping
+        # the latter would enumerate departures the hot-loop boarding check
+        # then rejects, silently losing journeys.
         for stop_id, walk in source_seeds.items():
             stop = self.stops.get(stop_id)
             access = walk + (stop.rider_transit_time_sec if stop is not None else 0)
@@ -901,9 +691,8 @@ class RaptorRouter:
                 dep_list, _ = self.route_pos_trips[rid][pos]
                 is_carpool = route is not None and route.agency_id == "CARPOOL"
                 if is_carpool:
-                    # Include scheduled carpool deps the rider can still catch:
-                    # leave at (sched - access) and board up to carpool_max_wait
-                    # after the scheduled departure.
+                    # A carpool driver waits, so a ride whose scheduled time has
+                    # already passed is still catchable within carpool_max_wait.
                     for d in dep_list:
                         eff = d - access
                         if eff <= win_end and (d + carpool_max_wait) >= (win_start + access):
@@ -914,39 +703,182 @@ class RaptorRouter:
                     for d in dep_list[lo:hi]:
                         deps.add(d - access)
 
-        ordered = sorted(deps, reverse=True)  # latest -> earliest (rRAPTOR sweep)
-        if len(ordered) > CONFIG.MAX_DEPARTURES:
-            step = len(ordered) / CONFIG.MAX_DEPARTURES
-            ordered = [ordered[int(i * step)] for i in range(CONFIG.MAX_DEPARTURES)]
+        # Collapse departures a rider could not tell apart. Seed stops each have
+        # their own access time, so one trip generates a different "leave by"
+        # instant per seed — the raw list here runs to hundreds of entries a
+        # median 27 seconds apart, and each one costs a full scan that then
+        # produces a journey already found. Flooring to the minute is safe in
+        # the direction that matters: leaving slightly earlier can only ever
+        # catch strictly more vehicles, never fewer.
+        exact = int(user_requested_dep_sec) if user_requested_dep_sec is not None else None
+        by_minute: Dict[int, int] = {}
+        for d in deps:
+            minute = d // 60
+            prev = by_minute.get(minute)
+            if prev is None or d < prev:
+                by_minute[minute] = d
+        if exact is not None and win_start <= exact <= win_end:
+            by_minute[exact // 60] = exact  # never lose the rider's own time
+
+        ordered = sorted(by_minute.values())
+        ceiling = max(1, CONFIG.MAX_DEPARTURES_CEILING)
+        if len(ordered) > ceiling:
+            # Thin evenly across the window rather than truncating one end, so
+            # both early and late options survive.
+            step = len(ordered) / ceiling
+            thinned = [ordered[int(i * step)] for i in range(ceiling)]
+            if exact is not None and exact in by_minute.values() and exact not in thinned:
+                thinned[0] = exact
+            ordered = sorted(set(thinned))
         return ordered
+
+    # ----- per-query search state (allocated once, reused per departure) ----- #
+    def _build_state(self, n_stops: int, max_rounds: int) -> "_SearchState":
+        state = self._search_state
+        if (state is None or state.n_stops < n_stops or state.max_rounds < max_rounds):
+            state = _SearchState(n_stops, max_rounds)
+            self._search_state = state
+        else:
+            state.reset()
+        return state
+
+    def _build_heuristic(self, target_seeds: Dict[str, int], n_stops: int) -> Optional[List[float]]:
+        """
+        Admissible lower bound on remaining travel time, one entry per stop.
+
+        The bound has to hold for the CLOSEST target seed, not the average of
+        them — an address destination can have dozens of seeds spread over
+        kilometres, and a centroid-only bound overestimates for stops sitting
+        near one edge of that spread, which prunes journeys that were valid.
+
+        Computing a true per-stop minimum would cost stops x targets haversines
+        (over a million on a real query). The triangle inequality gives the
+        same guarantee for the price of one haversine per stop:
+
+            dist(stop, nearest_target) >= dist(stop, centroid) - spread
+
+        where `spread` is the farthest any target seed sits from the centroid.
+        Dividing by a speed no vehicle exceeds turns the distance into a time
+        that is never an over-estimate, which is exactly what admissibility
+        requires.
+        """
+        stops = self.stops
+        t_stops = [stops[sid] for sid in target_seeds if sid in stops]
+        if not t_stops:
+            return None
+
+        t_lat = sum(s.lat for s in t_stops) / len(t_stops)
+        t_lon = sum(s.lon for s in t_stops) / len(t_stops)
+        spread_m = 0.0
+        for s in t_stops:
+            d = haversine_m(t_lat, t_lon, s.lat, s.lon)
+            if d > spread_m:
+                spread_m = d
+
+        max_speed = CONFIG.ASTAR_MAX_SPEED_MPS
+        heuristic = [0.0] * n_stops
+        cos_t = math.cos(math.radians(t_lat))
+        rad = math.radians
+        sin = math.sin
+        atan2 = math.atan2
+        sqrt = math.sqrt
+        for stop in stops.values():
+            idx = stop.idx
+            if idx < 0 or idx >= n_stops:
+                continue
+            d_lat = rad(t_lat - stop.lat)
+            d_lon = rad(t_lon - stop.lon)
+            a = (sin(d_lat / 2) ** 2
+                 + math.cos(rad(stop.lat)) * cos_t * sin(d_lon / 2) ** 2)
+            dist_m = 6371000.0 * 2 * atan2(sqrt(a), sqrt(1 - a)) - spread_m
+            heuristic[idx] = dist_m / max_speed if dist_m > 0.0 else 0.0
+        return heuristic
 
     # ----- profile query: every distinct departure variant in the window ----- #
     def _run_profile(self, source_seeds, target_seeds, departures,
                      win_start, win_end,
+                     settings: RuntimeSettings,
                      min_transfers: int = 0, max_transfers: Optional[int] = None,
                      user_requested_dep_sec: Optional[int] = None,
                      exhaustive: bool = False):
         """
-        Return EVERY distinct journey whose first-leg departure falls inside the
-        window — not just the single earliest-arrival one.
+        Return every distinct journey whose effective origin departure falls
+        inside the window — not just the single earliest-arrival one.
 
-        The incremental range-RAPTOR sweep shares one arrival/best state across
-        all departures and only records a journey when it *strictly* improves the
-        target arrival. When several first-leg departures connect to the same
-        later legs they arrive at the same final time, so all but the first are
-        silently dropped. To surface each departure variant, we run an
-        independent (fresh-state) earliest-arrival RAPTOR per departure and merge
-        the distinct results. ``_run_range_raptor`` allocates its own labels on
-        every call, so single-departure invocations are fully self-contained.
+        Each departure gets its own earliest-arrival scan so that departure
+        variants stay distinct (a shared-state sweep collapses journeys that
+        reach the target at the same time). The expensive part of that used to
+        be rebuilding a rounds x stops label table and an all-stops heuristic
+        per departure; both are now built once per query and reused, which is
+        where the bulk of the old runtime went.
         """
+        n_stops = len(self._idx_to_stop_id)
+        max_rounds = settings.round_ceiling()
+        if max_transfers is not None:
+            max_rounds = min(max_rounds, int(max_transfers) + 1)
+        max_rounds = max(1, max_rounds)
+
+        state = self._build_state(n_stops, max_rounds)
+        heuristic = self._build_heuristic(target_seeds, n_stops)
+
+        # Resolve seed ids once for the whole query.
+        source_seed_items: List[Tuple[int, str, int]] = []
+        source_zero_walk: set = set()
+        for sid, walk in source_seeds.items():
+            try:
+                s_idx = self._ensure_stop_idx(sid)
+            except KeyError:
+                continue
+            source_seed_items.append((s_idx, sid, int(walk)))
+            if int(walk) == 0:
+                source_zero_walk.add(s_idx)
+
+        target_idx_to_walk: Dict[int, int] = {}
+        for sid, walk in target_seeds.items():
+            try:
+                t_idx = self._ensure_stop_idx(sid)
+            except KeyError:
+                continue
+            prev = target_idx_to_walk.get(t_idx)
+            if prev is None or int(walk) < prev:
+                target_idx_to_walk[t_idx] = int(walk)
+
+        if not source_seed_items or not target_idx_to_walk:
+            return {"journeys": []}
+
         merged: List[dict] = []
         seen: set = set()
-        # Earliest departure first so the merged list is naturally time-ordered.
-        for dep in sorted(set(departures)):
-            res = self._run_range_raptor(
+
+        # Sweep departures latest-first and carry an arrival bound forward.
+        #
+        # A rider leaving EARLIER can always take the journey a later departure
+        # found — just wait at the origin — so the best arrival for a later
+        # departure is a valid upper bound for every earlier one. Handing that
+        # bound to the next scan lets the A* test prune from the first round
+        # instead of only after the scan has found something itself, which is
+        # most of the work on a long cross-region trip.
+        #
+        # The bound carries slack worth one walk threshold. Without it the scan
+        # would prune any journey arriving later than the best so far, which is
+        # exactly where a slower option that saves the rider a long walk lives —
+        # and those are the ones worth surfacing. Slack keeps them reachable
+        # while still cutting off the genuinely hopeless.
+        bound_slack = max(0, settings.ondemand_walk_threshold_sec)
+        arrival_bound = INF
+
+        for dep in sorted(departures, reverse=True):
+            state.reset()
+            found = self._run_departure(
+                state=state,
+                heuristic=heuristic,
+                dep_time=dep,
+                arrival_bound=arrival_bound,
+                source_seed_items=source_seed_items,
+                source_zero_walk=source_zero_walk,
+                target_idx_to_walk=target_idx_to_walk,
                 source_seeds=source_seeds,
-                target_seeds=target_seeds,
-                departures_desc=[dep],
+                settings=settings,
+                max_rounds=max_rounds,
                 win_start=win_start,
                 win_end=win_end,
                 min_transfers=min_transfers,
@@ -954,7 +886,9 @@ class RaptorRouter:
                 user_requested_dep_sec=user_requested_dep_sec,
                 exhaustive=exhaustive,
             )
-            for j in res["journeys"]:
+            for j in found:
+                if j["arrival_time"] + bound_slack < arrival_bound:
+                    arrival_bound = j["arrival_time"] + bound_slack
                 legs = j["legs"]
                 if not legs:
                     continue
@@ -970,34 +904,36 @@ class RaptorRouter:
                 seen.add(sig)
                 merged.append(j)
 
-        # Independent departure sweeps can each find their own way to the same
-        # single-instance ride (most notably a carpool trip, which has exactly
-        # one real-world departure) and board it after waiting a different
-        # amount of slack time. Those aren't distinct journeys — same trips,
-        # same target — just computed from different starting points in the
-        # window. Keep only the earliest-arriving (= least-wait/least-delay)
-        # variant per exact trip sequence + target combination.
+        # Collapse journeys that ride the same vehicles.
+        #
+        # A GTFS trip_id identifies one specific run, so two journeys sharing a
+        # trip sequence are the same vehicles boarded via slightly different
+        # stops — different departure sweeps finding their own way onto the same
+        # train, or the same train reached through neighbouring seed stops. A
+        # rider sees one option, not sixteen differing by six seconds of walking.
+        #
+        # The survivor is the one that gets them to their door soonest;
+        # arrival_time already includes the egress walk, so less walking wins
+        # ties on its own. Successive runs of the same route keep their own
+        # identity because they are genuinely different trips.
         best_by_trip_seq: Dict[tuple, dict] = {}
         for j in merged:
-            key = (
-                tuple(leg.get("trip_id") for leg in j["legs"] if leg.get("type") == "transit"),
-                j.get("target_stop_id"),
-                j.get("target_walk_seconds", 0),
-            )
+            key = tuple(leg.get("trip_id") for leg in j["legs"] if leg.get("type") == "transit")
             prev = best_by_trip_seq.get(key)
-            if prev is None or j["arrival_time"] < prev["arrival_time"]:
+            if prev is None or (j["arrival_time"], j.get("target_walk_seconds", 0)) < \
+                    (prev["arrival_time"], prev.get("target_walk_seconds", 0)):
                 best_by_trip_seq[key] = j
-        merged = list(best_by_trip_seq.values())
 
-        merged.sort(key=lambda r: r["legs"][0]["departure_time"])
-        return {"journeys": merged}
+        out = list(best_by_trip_seq.values())
+        out.sort(key=lambda r: r["legs"][0]["departure_time"])
+        return {"journeys": out}
 
-    # ----- the incremental Range RAPTOR sweep ----- #
-    def _run_range_raptor(self, source_seeds, target_seeds,
-                          departures_desc, win_start, win_end,
-                          min_transfers: int = 0, max_transfers: Optional[int] = None,
-                          user_requested_dep_sec: Optional[int] = None,
-                          exhaustive: bool = False):
+    # ----- one earliest-arrival scan from one departure instant ----- #
+    def _run_departure(self, *, state, heuristic, dep_time, arrival_bound,
+                       source_seed_items, source_zero_walk, target_idx_to_walk,
+                       source_seeds, settings: RuntimeSettings, max_rounds,
+                       win_start, win_end, min_transfers, max_transfers,
+                       user_requested_dep_sec, exhaustive) -> List[dict]:
         # Local bindings for the hot loop.
         stops = self.stops
         routes = self.routes
@@ -1007,378 +943,324 @@ class RaptorRouter:
         route_pos_trips = self.route_pos_trips
         route_stop_idx_seq = self.route_stop_idx_seq
         idx_to_sid = self._idx_to_stop_id
-        n_stops = len(idx_to_sid)
+        ensure_idx = self._ensure_stop_idx
 
-        max_rounds = CONFIG.effective_max_rounds()
-        if max_transfers is not None:
-            max_rounds = min(max_rounds, int(max_transfers) + 1)
-        buffer = CONFIG.TRANSFER_BUFFER_SEC
-        astar = CONFIG.ENABLE_ASTAR_PRUNING
-        max_speed = CONFIG.ASTAR_MAX_SPEED_MPS
-        carpool_max_wait = CONFIG.CARPOOL_MAX_WAIT_SEC
+        arrival = state.arrival
+        best = state.best
+        parent = state.parent
+        touched = state.touched
+        touched_best = state.touched_best
 
-        # Array-indexed labels (much faster than dicts on the inner loop).
-        # `INF` sentinel; the algorithm only writes strictly-smaller values.
-        arrival = [[INF] * n_stops for _ in range(max_rounds + 1)]
-        best = [INF] * n_stops
-        parent = [dict() for _ in range(max_rounds + 1)]
+        buffer = settings.transfer_buffer_sec
+        carpool_max_wait = settings.carpool_max_wait_sec
+        astar = heuristic is not None
 
-        # Pre-compute the effective target "ghost stop" using haversine to the
-        # closest target seed stop — keeps the A* heuristic correct when the
-        # destination is an address (multiple target stops, each with a walk).
-        target_idx_to_walk: Dict[int, int] = {}
-        for sid, walk in target_seeds.items():
-            try:
-                t_idx = self._ensure_stop_idx(sid)
-            except KeyError:
+        # Best pin-effective arrival found so far, maintained incrementally.
+        # The old code recomputed this by looping every target seed after every
+        # single improvement, inside the innermost route scan.
+        # Seeded from the previous (later) departure — see _run_profile.
+        bt = arrival_bound
+        target_walk_of = target_idx_to_walk.get
+
+        # ---- Seed round 0: origin -> each source-side stop ---- #
+        marked: set = set()
+        r0 = arrival[0]
+        p0 = parent[0]
+        t0 = touched[0]
+        for s_idx, sid, walk in source_seed_items:
+            arr = dep_time + walk
+            if arr < r0[s_idx]:
+                r0[s_idx] = arr
+                t0.append(s_idx)
+                if arr < best[s_idx]:
+                    best[s_idx] = arr
+                    touched_best.append(s_idx)
+                    t_walk = target_walk_of(s_idx)
+                    if t_walk is not None and arr + t_walk < bt:
+                        bt = arr + t_walk
+                # A walk>0 parent marks a virtual entry from the origin pin;
+                # the caller replaces it with a real walking / rideshare leg.
+                p0[s_idx] = (("__PIN__", None, None, "walk", dep_time, arr, 0)
+                             if walk > 0 else None)
+                marked.add(s_idx)
+
+        # Footpath relaxation on the round-0 frontier (sorted -> Early Pruning).
+        for s_idx in list(marked):
+            base_arr = r0[s_idx]
+            if base_arr >= INF:
                 continue
-            target_idx_to_walk[t_idx] = min(target_idx_to_walk.get(t_idx, INF), int(walk))
+            budget = bt - base_arr
+            for n_idx, walk_s in stops[idx_to_sid[s_idx]].footpath_idx:
+                if walk_s >= budget:  # sorted ascending -> nothing later helps
+                    break
+                new_arr = base_arr + walk_s
+                if new_arr < r0[n_idx]:
+                    r0[n_idx] = new_arr
+                    t0.append(n_idx)
+                    if new_arr < best[n_idx]:
+                        best[n_idx] = new_arr
+                        touched_best.append(n_idx)
+                        t_walk = target_walk_of(n_idx)
+                        if t_walk is not None and new_arr + t_walk < bt:
+                            bt = new_arr + t_walk
+                        budget = bt - base_arr
+                    p0[n_idx] = (idx_to_sid[s_idx], None, None, "walk",
+                                 base_arr, new_arr, 0)
+                    marked.add(n_idx)
 
-        # Heuristic anchor: average lat/lon of target seeds, weighted lightly.
-        if target_seeds:
-            t_lats = [stops[sid].lat for sid in target_seeds if sid in stops]
-            t_lons = [stops[sid].lon for sid in target_seeds if sid in stops]
-            t_lat = sum(t_lats) / len(t_lats)
-            t_lon = sum(t_lons) / len(t_lons)
-        else:
-            t_lat = t_lon = 0.0
+        # ---- Main rounds ---- #
+        # k+1 rule: once the shallowest journey is found at round k, keep
+        # scanning `extra_transfer_rounds` more rounds and then stop. A direct
+        # trip that leaves the rider with a long walk at both ends can lose to
+        # a one-transfer trip that drops them at the door, so the level below
+        # the first hit is always worth looking at — the levels below THAT
+        # almost never are, and they are what made deep searches slow.
+        extra_rounds = 0 if exhaustive else max(0, settings.extra_transfer_rounds)
+        first_hit_round: Optional[int] = None
 
-        # Precompute heuristic per stop ONCE (target doesn't move during query).
-        if astar:
-            heuristic = [0.0] * n_stops
-            cos_t = math.cos(math.radians(t_lat))
-            for stop in stops.values():
-                if stop.idx < 0 or stop.idx >= n_stops:
+        for k in range(1, max_rounds + 1):
+            routes_to_scan: Dict[str, int] = {}
+            prev_arrival = arrival[k - 1]
+            prev_parent = parent[k - 1]
+
+            # "Ready to board" time per marked stop for this round. Round 1 is
+            # origin access (the boarding stop's own rider transit time, once).
+            # Rounds >= 2 are transfers: alighting stop's rider transit time
+            # (off the vehicle and out) plus the boarding stop's (in and onto
+            # the next) — the same stop on both sides when the transfer needed
+            # no walk. Mirrors AZ3's Neo4j rider_transit_time handling.
+            board_ready: Dict[int, float] = {}
+            for s_idx in marked:
+                raw_arr = prev_arrival[s_idx]
+                if raw_arr >= INF:
                     continue
-                d_lat = math.radians(t_lat - stop.lat)
-                d_lon = math.radians(t_lon - stop.lon)
-                a = (math.sin(d_lat / 2) ** 2
-                     + math.cos(math.radians(stop.lat)) * cos_t * math.sin(d_lon / 2) ** 2)
-                dist_m = 6371000.0 * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-                heuristic[stop.idx] = dist_m / max_speed
-        else:
-            heuristic = None
+                if astar and bt < INF and raw_arr + heuristic[s_idx] > bt:
+                    continue
 
-        def best_target_arrival() -> float:
-            """Pin-arrival = stop-arrival + walk from that stop to pin."""
-            ba = INF
-            for t_idx, walk in target_idx_to_walk.items():
-                v = best[t_idx] + walk
-                if v < ba:
-                    ba = v
-            return ba
-
-        results: List[dict] = []
-        seen: set = set()
-
-        # Resolve source seed ids once.
-        source_seed_items: List[Tuple[int, str, int]] = []
-        source_zero_walk: set = set()
-        for sid, walk in source_seeds.items():
-            try:
-                s_idx = self._ensure_stop_idx(sid)
-                source_seed_items.append((s_idx, sid, int(walk)))
-                if int(walk) == 0:
-                    source_zero_walk.add(s_idx)
-            except KeyError:
-                continue
-
-        # When AZ3 (or any caller) asks for journeys with transfers, keep scanning
-        # past the first direct hit instead of bailing on EARLY_STOP_FIRST_JOURNEY.
-        early_stop = (
-            CONFIG.EARLY_STOP_FIRST_JOURNEY
-            and not exhaustive
-            and int(min_transfers) == 0
-            and (max_transfers is None or int(max_transfers) == 0)
-        )
-        extra_rounds = max(0, CONFIG.EARLY_STOP_EXTRA_ROUNDS)
-        target_indices = list(target_idx_to_walk.keys())
-
-        for dep_time in departures_desc:
-            # ---- Seed round 0: pin -> each source-side stop ---- #
-            marked: set = set()
-            r0 = arrival[0]
-            p0 = parent[0]
-            for s_idx, sid, walk in source_seed_items:
-                arr = dep_time + walk
-                if arr < r0[s_idx]:
-                    r0[s_idx] = arr
-                    if arr < best[s_idx]:
-                        best[s_idx] = arr
-                    # walk parent = None means it's a virtual source pin entry.
-                    if walk > 0:
-                        # Encoded as a walk from the *origin pin* (special).
-                        p0[s_idx] = ("__PIN__", None, None, "walk", dep_time, arr, 0)
+                board_rtt = stops[idx_to_sid[s_idx]].rider_transit_time_sec
+                if k == 1:
+                    board_ready[s_idx] = raw_arr + board_rtt
+                else:
+                    link = prev_parent.get(s_idx)
+                    if link is not None and link[3] == "walk" and link[0] != "__PIN__":
+                        alight_stop = stops.get(link[0])
+                        alight_rtt = alight_stop.rider_transit_time_sec if alight_stop is not None else 0
+                        board_ready[s_idx] = raw_arr + alight_rtt + board_rtt
                     else:
-                        p0[s_idx] = None  # genuine starting stop
-                    marked.add(s_idx)
+                        board_ready[s_idx] = raw_arr + 2 * board_rtt
 
-            # Footpath relaxation on the round-0 frontier (sorted -> Early Pruning).
-            best_target = best_target_arrival()
+                s_id = idx_to_sid[s_idx]
+                for rid in stop_to_routes.get(s_id, ()):
+                    pos = route_stop_index[rid][s_id]
+                    cur = routes_to_scan.get(rid)
+                    if cur is None or pos < cur:
+                        routes_to_scan[rid] = pos
+
+            marked = set()
+            cur_arrival = arrival[k]
+            cur_parent = parent[k]
+            cur_touched = touched[k]
+
+            for rid, start_pos in routes_to_scan.items():
+                route = routes[rid]
+                route_stops = route.stops
+                stop_idx_seq = route_stop_idx_seq[rid]
+                pos_trips = route_pos_trips[rid]
+                is_carpool = route.agency_id == "CARPOOL"
+                cur_trip = None
+                board_stop_id = None
+                board_time = None
+                board_delay = 0
+                trip_arr = None
+
+                for pos in range(start_pos, len(route_stops)):
+                    stop_id = route_stops[pos]
+                    s_idx = stop_idx_seq[pos]
+
+                    # alight: improve arrival if the boarded trip gets here sooner
+                    if cur_trip is not None:
+                        arr_time = trip_arr[pos] + board_delay
+                        if arr_time < best[s_idx] and arr_time < bt:
+                            cur_arrival[s_idx] = arr_time
+                            cur_touched.append(s_idx)
+                            best[s_idx] = arr_time
+                            touched_best.append(s_idx)
+                            cur_parent[s_idx] = (board_stop_id, cur_trip, board_stop_id,
+                                                 "transit", board_time, arr_time, board_delay)
+                            marked.add(s_idx)
+                            t_walk = target_walk_of(s_idx)
+                            if t_walk is not None and arr_time + t_walk < bt:
+                                bt = arr_time + t_walk
+
+                    # board: can an earlier trip be caught from a prior round?
+                    prev = prev_arrival[s_idx]
+                    if prev < INF:
+                        min_dep = board_ready.get(s_idx, prev) + (buffer if k > 1 else 0)
+                        # At the picked boarding node (walk=0) the rider is
+                        # already standing there at the sweep departure, so no
+                        # rider transit time before a flex carpool board.
+                        if is_carpool and k == 1 and s_idx in source_zero_walk:
+                            min_dep = prev
+                            if user_requested_dep_sec is not None:
+                                min_dep = max(min_dep, int(user_requested_dep_sec))
+                        dep_list, tid_list = pos_trips[pos]
+                        i = bisect_left(dep_list, min_dep)
+                        if i < len(dep_list):
+                            cand_time = dep_list[i]
+                            if cur_trip is None or cand_time < board_time:
+                                cur_trip = tid_list[i]
+                                board_stop_id = stop_id
+                                board_time = cand_time
+                                board_delay = 0
+                                trip_arr = trips[cur_trip].arrival_times
+                        elif is_carpool and dep_list:
+                            # Every scheduled departure has passed, but a driver
+                            # waits: board late and shift the whole ride by the
+                            # wait, which is reported to the rider as a delay.
+                            sched_dep = dep_list[-1]
+                            target_board = min_dep
+                            if (user_requested_dep_sec is not None
+                                    and k == 1
+                                    and s_idx in source_zero_walk
+                                    and user_requested_dep_sec >= sched_dep):
+                                target_board = max(min_dep, int(user_requested_dep_sec))
+                            wait = target_board - sched_dep
+                            if 0 <= wait <= carpool_max_wait:
+                                if cur_trip is None or target_board < board_time:
+                                    cur_trip = tid_list[-1]
+                                    board_stop_id = stop_id
+                                    board_time = target_board if wait > 0 else sched_dep
+                                    board_delay = wait
+                                    trip_arr = trips[cur_trip].arrival_times
+
+            # footpath relaxation on newly-improved stops (Early Pruning again)
             for s_idx in list(marked):
-                base_arr = r0[s_idx]
+                base_arr = cur_arrival[s_idx]
                 if base_arr >= INF:
                     continue
-                src_stop = stops[idx_to_sid[s_idx]]
-                budget = best_target - base_arr
-                for to_sid, walk_s in src_stop.footpaths:
-                    # EARLY PRUNING: footpaths are sorted ascending by walk_s.
+                budget = bt - base_arr
+                if budget <= 0:
+                    continue
+                for n_idx, walk_s in stops[idx_to_sid[s_idx]].footpath_idx:
                     if walk_s >= budget:
                         break
-                    n_idx = self._ensure_stop_idx(to_sid)
                     new_arr = base_arr + walk_s
-                    if new_arr < r0[n_idx]:
-                        r0[n_idx] = new_arr
-                        if new_arr < best[n_idx]:
-                            best[n_idx] = new_arr
-                            best_target = best_target_arrival()
-                            budget = best_target - base_arr
-                        p0[n_idx] = (idx_to_sid[s_idx], None, None, "walk",
-                                     base_arr, new_arr, 0)
+                    if new_arr < best[n_idx]:
+                        cur_arrival[n_idx] = new_arr
+                        cur_touched.append(n_idx)
+                        best[n_idx] = new_arr
+                        touched_best.append(n_idx)
+                        cur_parent[n_idx] = (idx_to_sid[s_idx], None, None, "walk",
+                                             base_arr, new_arr, 0)
                         marked.add(n_idx)
-
-            # ---- Main rounds ---- #
-            first_hit_round: Optional[int] = None
-            for k in range(1, max_rounds + 1):
-                routes_to_scan: Dict[str, int] = {}
-                prev_arrival = arrival[k - 1]
-                prev_parent = parent[k - 1]
-                bt = best_target_arrival()
-
-                # Rider-transit-time-adjusted "ready to board" time per marked
-                # stop for this round. Round 1 = origin access (boarding
-                # stop's own rider transit time, once). Rounds >= 2 = a
-                # transfer: alighting stop's rider transit time (get off +
-                # out) + boarding stop's rider transit time (in + onto the
-                # next vehicle) — same stop on both sides if it was a direct,
-                # walk-free transfer. Mirrors AZ3's Neo4j `rider_transit_time`
-                # handling on origin boarding and transfer legs.
-                board_ready: Dict[int, float] = {}
-                for s_idx in marked:
-                    if astar and bt < INF:
-                        ca = prev_arrival[s_idx]
-                        if ca + heuristic[s_idx] > bt:
-                            continue
-
-                    raw_arr = prev_arrival[s_idx]
-                    if raw_arr < INF:
-                        board_rtt = stops[idx_to_sid[s_idx]].rider_transit_time_sec
-                        if k == 1:
-                            board_ready[s_idx] = raw_arr + board_rtt
-                        else:
-                            link = prev_parent.get(s_idx)
-                            if link is not None and link[3] == "walk" and link[0] != "__PIN__":
-                                alight_stop = stops.get(link[0])
-                                alight_rtt = alight_stop.rider_transit_time_sec if alight_stop is not None else 0
-                                board_ready[s_idx] = raw_arr + alight_rtt + board_rtt
-                            else:
-                                # Direct alight (no footpath) — same physical
-                                # stop is both the "from" and "to" side.
-                                board_ready[s_idx] = raw_arr + 2 * board_rtt
-
-                    s_id = idx_to_sid[s_idx]
-                    for rid in stop_to_routes.get(s_id, ()):
-                        pos = route_stop_index[rid][s_id]
-                        cur = routes_to_scan.get(rid)
-                        if cur is None or pos < cur:
-                            routes_to_scan[rid] = pos
-
-                marked = set()
-                cur_arrival = arrival[k]
-                cur_parent = parent[k]
-
-                for rid, start_pos in routes_to_scan.items():
-                    route = routes[rid]
-                    route_stops = route.stops
-                    stop_idx_seq = route_stop_idx_seq[rid]
-                    pos_trips = route_pos_trips[rid]
-                    is_carpool = route.agency_id == "CARPOOL"
-                    cur_trip = None
-                    board_stop_id = None
-                    board_time = None
-                    board_delay = 0
-                    trip_arr = None
-                    n_route_stops = len(route_stops)
-
-                    for pos in range(start_pos, n_route_stops):
-                        stop_id = route_stops[pos]
-                        s_idx = stop_idx_seq[pos]
-
-                        # alight: improve arrival if the boarded trip is better.
-                        if cur_trip is not None:
-                            arr_time = trip_arr[pos] + board_delay
-                            if arr_time < best[s_idx] and arr_time < bt:
-                                cur_arrival[s_idx] = arr_time
-                                best[s_idx] = arr_time
-                                cur_parent[s_idx] = (board_stop_id, cur_trip, board_stop_id,
-                                                     "transit", board_time, arr_time, board_delay)
-                                marked.add(s_idx)
-                                bt = best_target_arrival()
-
-                        # board: catch an earlier trip from a prior round?
-                        prev = prev_arrival[s_idx]
-                        if prev < INF:
-                            min_dep = board_ready.get(s_idx, prev) + (buffer if k > 1 else 0)
-                            # At the picked boarding node (walk=0), the rider is
-                            # already at the stop at the sweep departure — do not
-                            # require rider-transit-time before a flex carpool board.
-                            if is_carpool and k == 1 and s_idx in source_zero_walk:
-                                min_dep = prev + (buffer if k > 1 else 0)
-                                if user_requested_dep_sec is not None:
-                                    min_dep = max(min_dep, int(user_requested_dep_sec))
-                            dep_list, tid_list = pos_trips[pos]
-                            i = bisect_left(dep_list, min_dep)
-                            if i < len(dep_list):
-                                cand_time = dep_list[i]
-                                if cur_trip is None or cand_time < board_time:
-                                    cur_trip = tid_list[i]
-                                    board_stop_id = stop_id
-                                    board_time = cand_time
-                                    board_delay = 0
-                                    trip_arr = trips[cur_trip].arrival_times
-                            elif is_carpool and dep_list:
-                                sched_dep = dep_list[-1]
-                                target_board = min_dep
-                                if (user_requested_dep_sec is not None
-                                        and k == 1
-                                        and s_idx in source_zero_walk
-                                        and user_requested_dep_sec >= sched_dep):
-                                    target_board = max(min_dep, int(user_requested_dep_sec))
-                                wait = target_board - sched_dep
-                                if 0 <= wait <= carpool_max_wait:
-                                    if cur_trip is None or target_board < board_time:
-                                        cur_trip = tid_list[-1]
-                                        board_stop_id = stop_id
-                                        board_time = target_board if wait > 0 else sched_dep
-                                        board_delay = wait
-                                        trip_arr = trips[cur_trip].arrival_times
-
-                # footpath relaxation on newly-improved stops (sorted -> Early Pruning).
-                bt = best_target_arrival()
-                for s_idx in list(marked):
-                    base_arr = cur_arrival[s_idx]
-                    if base_arr >= INF:
-                        continue
-                    src_stop = stops[idx_to_sid[s_idx]]
-                    budget = bt - base_arr
-                    if budget <= 0:
-                        continue
-                    for to_sid, walk_s in src_stop.footpaths:
-                        if walk_s >= budget:  # sorted -> nothing else can help
+                        t_walk = target_walk_of(n_idx)
+                        if t_walk is not None and new_arr + t_walk < bt:
+                            bt = new_arr + t_walk
+                        budget = bt - base_arr
+                        if budget <= 0:
                             break
-                        n_idx = self._ensure_stop_idx(to_sid)
-                        new_arr = base_arr + walk_s
-                        if new_arr < best[n_idx]:
-                            cur_arrival[n_idx] = new_arr
-                            best[n_idx] = new_arr
-                            cur_parent[n_idx] = (idx_to_sid[s_idx], None, None, "walk",
-                                                 base_arr, new_arr, 0)
-                            marked.add(n_idx)
-                            bt = best_target_arrival()
-                            budget = bt - base_arr
-                            if budget <= 0:
-                                break
 
-                if not marked:
-                    break  # nothing improved this round → done
+            if not marked:
+                break  # nothing improved this round -> the search is exhausted
 
-                # ---- Early stop: as soon as ANY target seed has been reached
-                # (in this round or earlier), stop scanning higher-round
-                # alternatives. User explicitly prefers the fewest-transfer
-                # journey, even if a deeper search might shave seconds.
-                # Adding extra_rounds (default 0) keeps a small safety margin
-                # for catching a faster, slightly-deeper alternative.
-                if early_stop:
-                    if first_hit_round is None:
-                        for t_idx in target_indices:
-                            if arrival[k][t_idx] < INF:
-                                first_hit_round = k
-                                break
-                    if first_hit_round is not None and k >= first_hit_round + extra_rounds:
-                        break
+            if not exhaustive:
+                if first_hit_round is None and (k - 1) >= int(min_transfers):
+                    for t_idx in target_idx_to_walk:
+                        if arrival[k][t_idx] < INF:
+                            first_hit_round = k
+                            break
+                if first_hit_round is not None and k >= first_hit_round + extra_rounds:
+                    break
 
-            # ---- Harvest journeys to any target-seed stop for this departure ---- #
-            raw: List[dict] = []
-            for k in range(1, max_rounds + 1):
-                arr_k = arrival[k]
-                for t_idx, walk in target_idx_to_walk.items():
-                    arr = arr_k[t_idx]
-                    if arr < INF:
-                        # Egress rider transit time: time to get off the
-                        # vehicle and out of the stop before the rider can
-                        # continue (walk to the pin, or be "arrived" for a
-                        # node-mode search). Applied on the LAST/final node,
-                        # mirroring the origin-side rider transit time.
-                        egress_rtt = stops[idx_to_sid[t_idx]].rider_transit_time_sec
-                        raw.append({
-                            "arrival_time": arr + egress_rtt + walk,  # pin-effective arrival
-                            "stop_arrival": arr,
-                            "target_stop_idx": t_idx,
-                            "target_walk": walk,
-                            "target_egress_rtt": egress_rtt,
-                            "num_transfers": k - 1,
-                            "round": k,
-                        })
-            for j in _filter_pareto_optimal(raw):
-                if j["num_transfers"] > CONFIG.MAX_TRANSFERS:
+        # ---- Harvest journeys to any target seed ---- #
+        raw: List[dict] = []
+        for k in range(1, max_rounds + 1):
+            arr_k = arrival[k]
+            for t_idx, walk in target_idx_to_walk.items():
+                arr = arr_k[t_idx]
+                if arr >= INF:
                     continue
-                if j["num_transfers"] < int(min_transfers):
-                    continue
-                if max_transfers is not None and j["num_transfers"] > int(max_transfers):
-                    continue
-                tgt_sid = idx_to_sid[j["target_stop_idx"]]
-                legs = self._reconstruct_path(tgt_sid, j["round"], parent, source_seeds)
-                if not legs:
-                    continue
-                if sum(1 for leg in legs if leg["type"] == "transit") - 1 > CONFIG.MAX_TRANSFERS:
-                    continue
-                self._normalize_carpool_output_legs(legs, user_requested_dep_sec)
-                first_dep = legs[0]["departure_time"]
-                # Keep only journeys whose EFFECTIVE ORIGIN DEPARTURE (the moment
-                # the traveler leaves the origin) is inside the window. That is the
-                # first-leg time minus the access walk from the origin/source seed
-                # to the first boarded stop — NOT the raw board time. Otherwise a
-                # journey that leaves at 17:56 but only boards its first bus at
-                # 18:10 (after a 14 min walk) would be wrongly dropped by an
-                # 18:00 board-time cutoff. Arrival/end time is never checked.
-                # Rider transit time applies at the true boarding stop of the
-                # first TRANSIT leg (not necessarily legs[0], which can be a
-                # same-system-node footpath walk preceding the first ride).
-                first_transit_leg = next((leg for leg in legs if leg.get("type") == "transit"), legs[0])
-                access_walk = int(source_seeds.get(first_transit_leg.get("from_stop_id"), 0))
-                board_stop = stops.get(first_transit_leg.get("from_stop_id"))
-                access_rtt = board_stop.rider_transit_time_sec if board_stop is not None else 0
-                if user_requested_dep_sec is not None:
-                    # Caller anchor (e.g. AZ3 search time) is the origin departure;
-                    # do not re-subtract RTT after carpool delay normalisation.
-                    eff_dep = int(user_requested_dep_sec)
-                else:
-                    eff_dep = first_dep - access_walk - access_rtt
-                if not (win_start <= eff_dep <= win_end):
-                    continue
-                sig = (first_dep, j["arrival_time"],
-                       tuple(leg.get("trip_id") or "walk" for leg in legs),
-                       tgt_sid, j["target_walk"])
-                if sig in seen:
-                    continue
-                seen.add(sig)
-                pin_arrival = self._pin_arrival_from_legs(
-                    legs, tgt_sid, j["target_walk"], j["target_egress_rtt"]
-                )
-                results.append({
-                    "arrival_time": pin_arrival,
-                    "stop_arrival": j["stop_arrival"],
-                    "target_stop_id": tgt_sid,
-                    "target_walk_seconds": j["target_walk"],
-                    "target_egress_rider_transit_seconds": j["target_egress_rtt"],
-                    "source_rider_transit_seconds": access_rtt,
-                    "user_requested_departure_sec": user_requested_dep_sec,
-                    "num_transfers": j["num_transfers"],
-                    "legs": legs,
+                # Egress rider transit time: off the vehicle and out of the
+                # stop before the rider can walk to the pin. Mirrors the
+                # origin-side charge.
+                egress_rtt = stops[idx_to_sid[t_idx]].rider_transit_time_sec
+                raw.append({
+                    "arrival_time": arr + egress_rtt + walk,   # pin-effective
+                    "stop_arrival": arr,
+                    "target_stop_idx": t_idx,
+                    "target_walk": walk,
+                    "target_egress_rtt": egress_rtt,
+                    "num_transfers": k - 1,
+                    "round": k,
                 })
 
-        results.sort(key=lambda r: r["legs"][0]["departure_time"])
-        return {"journeys": results}
+        # Reconstruct BEFORE filtering. The access walk is only knowable once
+        # the path exists (it depends which stop the journey actually boards
+        # at), and it is the deciding number in the case that matters most:
+        # a direct train reached after a 20-minute walk versus a bus two
+        # minutes away that connects to the same train. Filtering on the
+        # egress walk alone — all this could see beforehand — dropped the bus
+        # option as "more transfers, later arrival, same final walk" without
+        # ever noticing it saved the rider eighteen minutes on foot.
+        candidates: List[dict] = []
+        for j in raw:
+            if j["num_transfers"] < int(min_transfers):
+                continue
+            if max_transfers is not None and j["num_transfers"] > int(max_transfers):
+                continue
+            if settings.max_transfers is not None and j["num_transfers"] > settings.max_transfers:
+                continue
+            tgt_sid = idx_to_sid[j["target_stop_idx"]]
+            legs = self._reconstruct_path(tgt_sid, j["round"], parent, source_seeds)
+            if not legs:
+                continue
+            first_transit = next((leg for leg in legs if leg.get("type") == "transit"), legs[0])
+            j["legs"] = legs
+            j["target_stop_id"] = tgt_sid
+            j["access_walk"] = int(source_seeds.get(first_transit.get("from_stop_id"), 0))
+            j["total_walk"] = j["access_walk"] + j["target_walk"]
+            candidates.append(j)
+
+        results: List[dict] = []
+        for j in _filter_pareto_optimal(candidates):
+            legs = j["legs"]
+            tgt_sid = j["target_stop_id"]
+            self._normalize_carpool_output_legs(legs, user_requested_dep_sec)
+
+            # Keep only journeys whose EFFECTIVE ORIGIN DEPARTURE — the moment
+            # the rider leaves the origin — is inside the window. That is the
+            # first transit leg's departure minus the access leg and the
+            # boarding stop's rider transit time, not the raw board time:
+            # otherwise a journey that leaves at 17:56 and boards at 18:10
+            # after a 14-minute walk is wrongly dropped by an 18:00 cutoff.
+            # Arrival time is never used for filtering.
+            first_transit_leg = next((leg for leg in legs if leg.get("type") == "transit"), legs[0])
+            access_walk = j["access_walk"]
+            board_stop = stops.get(first_transit_leg.get("from_stop_id"))
+            access_rtt = board_stop.rider_transit_time_sec if board_stop is not None else 0
+            if user_requested_dep_sec is not None:
+                # The caller's anchor IS the origin departure; do not
+                # re-subtract access after carpool delay normalisation.
+                eff_dep = int(user_requested_dep_sec)
+            else:
+                eff_dep = legs[0]["departure_time"] - access_walk - access_rtt
+            if not (win_start <= eff_dep <= win_end):
+                continue
+
+            results.append({
+                "arrival_time": self._pin_arrival_from_legs(
+                    legs, tgt_sid, j["target_walk"], j["target_egress_rtt"]
+                ),
+                "stop_arrival": j["stop_arrival"],
+                "target_stop_id": tgt_sid,
+                "target_walk_seconds": j["target_walk"],
+                "target_egress_rider_transit_seconds": j["target_egress_rtt"],
+                "source_rider_transit_seconds": access_rtt,
+                "user_requested_departure_sec": user_requested_dep_sec,
+                "num_transfers": j["num_transfers"],
+                "legs": legs,
+            })
+        return results
 
   # ----- carpool delay normalisation (output only) ----- #
     def _normalize_carpool_output_legs(self, legs: List[dict],
@@ -1455,7 +1337,7 @@ class RaptorRouter:
         current_stop = target_stop_id
         current_round = last_round
         guard = 0
-        max_guard = (CONFIG.MAX_ROUNDS + 1) * 4
+        max_guard = (CONFIG.MAX_ROUNDS_CEILING + 1) * 4
         source_id_set = set(source_seeds.keys())
 
         while current_round > 0 and guard < max_guard:
@@ -1512,19 +1394,39 @@ class RaptorRouter:
 
 
 def _filter_pareto_optimal(journeys):
-    """Keep journeys non-dominated on (arrival_time, num_transfers)."""
+    """
+    Keep journeys non-dominated on (arrival_time, num_transfers, egress walk).
+
+    Walking is the third criterion for a reason. On (arrival, transfers) alone
+    this filter threw away exactly the journey the rider most wanted to see: a
+    direct trip that leaves them a 20-minute walk at the end beats a
+    one-transfer trip on both counts, so the one-transfer option that drops
+    them at the door was deleted here — before the walk-aware ranking further
+    downstream ever got to look at it.
+
+    Walk here is the rider's TOTAL time on foot — access plus egress — which
+    is why the caller reconstructs the legs before calling this. The server
+    then applies the same rule with departure time added, once journeys from
+    every departure in the window sit side by side.
+
+    The candidate list is rounds x target seeds — tens of entries — so the
+    pairwise comparison is cheaper than the sort it replaces would need to be.
+    """
     if not journeys:
         return []
-    journeys.sort(key=lambda x: x["arrival_time"])
+    scored = [(j, j["arrival_time"], j["num_transfers"],
+               j.get("total_walk", j.get("target_walk", 0)))
+              for j in journeys]
     pareto = []
-    for j in journeys:
-        dominated = any(
-            p["arrival_time"] <= j["arrival_time"] and p["num_transfers"] <= j["num_transfers"]
-            for p in pareto
-        )
+    for j, arr, nt, walk in scored:
+        dominated = False
+        for other, o_arr, o_nt, o_walk in scored:
+            if other is j:
+                continue
+            if (o_arr <= arr and o_nt <= nt and o_walk <= walk
+                    and (o_arr < arr or o_nt < nt or o_walk < walk)):
+                dominated = True
+                break
         if not dominated:
-            pareto = [p for p in pareto
-                      if not (j["arrival_time"] <= p["arrival_time"]
-                              and j["num_transfers"] <= p["num_transfers"])]
             pareto.append(j)
     return pareto

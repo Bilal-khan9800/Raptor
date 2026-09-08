@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 from typing import Dict, List, Optional, Tuple
 
-from config import CONFIG
+from config import CONFIG, DEFAULT_SETTINGS, RuntimeSettings
 from osrm_client import driving_client, haversine_km, walking_client
 
 
@@ -78,166 +78,59 @@ class EndPoint:
 # --------------------------------------------------------------------------- #
 # Seed building
 # --------------------------------------------------------------------------- #
-def _expand_seeds_from_point(
-    router, lat: float, lon: float, k: int, max_radius_m: float, cap: int,
-    *, log_label: str = "point",
-) -> Dict[str, int]:
+def access_radius_ladder(settings: RuntimeSettings) -> List[float]:
     """
-    Shared K-NN + route-coverage seed expansion, anchored at an arbitrary
-    (lat, lon). Used both for address pins (build_seeds) and for the
-    node-mode fallback (build_node_fallback_seeds), which anchors at the
-    picked stop's own coordinates instead of a pin's.
+    The radii an access search escalates through, nearest first.
 
-    Two complementary seed sets, merged and capped:
-      1. **K nearest stops** — local access, small walk seconds. Feeds
-         the common case where the anchor is next to a stop.
-      2. **Route-coverage set** — the CLOSEST stop of every distinct
-         route within ``max_radius_m``. Guarantees that a direct ride
-         starting from a farther stop is not missed just because K
-         nearest exhausted on a dense cluster serving only 1-2 routes.
+    One ladder replaces what used to be three separate seed builders — normal
+    address seeds, a node-mode fallback, and a long-access "transit desert"
+    retry — each with its own K, radius and cap (eleven settings between them).
+    They all did the same thing at different distances, so they are now the
+    same function called with a different radius.
 
-    Total seed count is capped at ``cap`` — the closest entries win.
+    The rider's access leg is not capped at walking distance, because a long
+    one becomes a rideshare rather than a walk: anything past
+    ``ride_threshold_m`` is priced as a drive and flagged for AZ3 to convert.
+    The outer limit is AZ3's own hubNodeDistance.
     """
-    tiers = [t for t in CONFIG.nearest_stops_tiers() if t <= max_radius_m]
-    if not tiers or tiers[-1] < max_radius_m:
-        tiers.append(max_radius_m)
-
-    nearest = router.nearest_stops_progressive(lat, lon, k, tiers)
-    if not nearest and tiers:
-        nearest = router.nearest_stops(lat, lon, k, tiers[-1])
-
-    coverage = router.stops_covering_routes_within(lat, lon, max_radius_m)
-
-    seeds: Dict[str, int] = {}
-    for sid, _d_m, walk_s in nearest:
-        seeds[sid] = min(seeds.get(sid, walk_s), walk_s)
-    added_from_coverage = 0
-    for sid, _d_m, walk_s in coverage:
-        if sid in seeds:
-            continue
-        seeds[sid] = walk_s
-        added_from_coverage += 1
-
-    cap = max(1, int(cap))
-    if len(seeds) > cap:
-        # Keep the closest cap entries (smallest walk_seconds wins).
-        trimmed = sorted(seeds.items(), key=lambda kv: kv[1])[:cap]
-        seeds = dict(trimmed)
-
-    print(
-        f"[seeds] {log_label} ({lat:.5f},{lon:.5f}) "
-        f"nearest={len(nearest)} route_coverage_added={added_from_coverage} "
-        f"total_seeds={len(seeds)} radius_m={int(max_radius_m)}"
-    )
-
-    return seeds
+    start = max(200.0, float(settings.access_start_radius_m))
+    outer = max(start, float(settings.access_max_m))
+    ladder = [start]
+    while ladder[-1] * 4 < outer:
+        ladder.append(ladder[-1] * 4)
+    ladder.append(outer)
+    return ladder
 
 
-def build_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
-                max_radius_m: Optional[float] = None) -> Dict[str, int]:
-    """
-    Build the {stop_id: walk_seconds} dict that the RAPTOR engine consumes.
-
-    * NODE mode (stop endpoint):
-        -> ``{stop_id: 0}``. Only the picked node itself is seeded; the
-        RAPTOR engine then relaxes footpaths, which are built exclusively
-        from same-system-node membership, so the search naturally walks
-        between agency nodes that share a system node without any long
-        cross-system walks. If this yields no usable journey, the caller
-        falls back to ``build_node_fallback_seeds()`` below.
-
-    * ADDRESS mode (coords endpoint):
-        K nearest stops + route-coverage stops via ``_expand_seeds_from_point``,
-        capped at ``ADDRESS_ACCESS_MAX_SEEDS`` (60 by default).
-
-    The straight-line walk seconds are sufficient for the engine — accurate
-    OSRM walking is only computed for the chosen entry/exit stops in the
-    post-processing pass (at most 2 OSRM calls per query).
-    """
-    if endpoint.kind == "stop":
-        if endpoint.stop_id not in router.stops:
-            raise ValueError(f"Unknown stop: {endpoint.stop_id}")
-        return {endpoint.stop_id: 0}
-
-    k = k or CONFIG.NEAREST_STOPS_K
-
-    address_cap = float(CONFIG.ADDRESS_ACCESS_WALK_MAX_M)
-    effective_max = max_radius_m if (max_radius_m is not None and max_radius_m > 0) else address_cap
-    effective_max = min(float(effective_max), address_cap)
-
-    return _expand_seeds_from_point(
-        router, endpoint.lat, endpoint.lon, k, effective_max,
-        CONFIG.ADDRESS_ACCESS_MAX_SEEDS, log_label="address pin",
-    )
-
-
-def build_node_fallback_seeds(endpoint: EndPoint, router, *, k: Optional[int] = None,
-                              max_radius_m: Optional[float] = None) -> Dict[str, int]:
-    """
-    Fallback seed set for a NODE endpoint whose primary ``{stop_id: 0}`` seed
-    produced zero usable journeys. Mirrors the address-mode K-NN +
-    route-coverage expansion, anchored at the picked stop's own coordinates
-    instead of a pin's, always keeping the originally picked stop seeded at
-    walk-cost 0 alongside the nearby alternatives.
-    """
-    if endpoint.kind != "stop":
-        raise ValueError("build_node_fallback_seeds requires a stop endpoint")
-    if endpoint.stop_id not in router.stops:
-        raise ValueError(f"Unknown stop: {endpoint.stop_id}")
-
-    stop = router.stops[endpoint.stop_id]
-    k = k or CONFIG.NODE_FALLBACK_K
-    max_r = float(max_radius_m or CONFIG.NODE_FALLBACK_WALK_MAX_M)
-
-    expanded = _expand_seeds_from_point(
-        router, stop.lat, stop.lon, k, max_r,
-        CONFIG.NODE_FALLBACK_MAX_SEEDS, log_label=f"node fallback ({endpoint.stop_id})",
-    )
-
-    seeds: Dict[str, int] = {endpoint.stop_id: 0}
-    for sid, walk_s in expanded.items():
-        if sid != endpoint.stop_id:
-            seeds[sid] = walk_s
-
-    cap = max(1, int(CONFIG.NODE_FALLBACK_MAX_SEEDS))
-    if len(seeds) > cap:
-        rest = sorted((kv for kv in seeds.items() if kv[0] != endpoint.stop_id), key=lambda kv: kv[1])
-        seeds = {endpoint.stop_id: 0, **dict(rest[:cap - 1])}
-
-    return seeds
-
-
-def build_long_access_seeds(
+def build_access_seeds(
     endpoint: EndPoint,
     router,
-    base_seeds: Optional[Dict[str, int]] = None,
+    settings: RuntimeSettings,
+    radius_m: float,
     *,
-    k: Optional[int] = None,
-    max_radius_m: Optional[float] = None,
+    anchor_stop_first: bool = True,
 ) -> Tuple[Dict[str, int], set]:
     """
-    Seed set for the "transit desert" fallback: the pin has no usable transit
-    inside ``ADDRESS_ACCESS_WALK_MAX_M``, so reach out to
-    ``LONG_ACCESS_MAX_M`` (AZ3's `hubNodeDistance`) and let the rider get to
-    that far stop by RIDESHARE rather than on foot.
+    Seeds reachable from one endpoint within ``radius_m``.
 
-    Returns ``(seeds, ride_access_stop_ids)``.
+    Returns ``({stop_id: access_seconds}, ride_access_stop_ids)``.
 
-    Seed cost is priced by mode, which is the whole point of this function:
+    Two complementary candidate sets, because either alone loses journeys:
 
-      * within ``LONG_ACCESS_RIDE_THRESHOLD_M``  -> walk seconds (unchanged)
-      * beyond it                                -> DRIVE seconds
+      1. **Nearest stops** — ordinary local access. Enough whenever the rider
+         is standing near transit.
+      2. **Route coverage** — the closest stop of every distinct route inside
+         the radius. This is the guarantee that no viable option is skipped: a
+         dense cluster of nearby stops all serving the same two lines can
+         exhaust a nearest-K search and hide a direct ride from a stop half a
+         mile further out. Seeding one stop per route makes that impossible.
 
-    Pricing a 7.9 mi access leg as a walk would put the rider on the road ~3.5
-    hours before the train they are supposed to catch, and
-    ``_collect_departures`` would enumerate boardings 3.5 hours into the
-    future. Driving it (~13 min) reproduces AZ3's graph search exactly: leave
-    home at 21:15, rideshare to West Dublin/Pleasanton, board BART at 21:28.
-
-    ``base_seeds`` (the normal address seeds the primary attempt already
-    computed) are merged in at their original cost, so the returned set is a
-    strict superset of what was already tried — the retry can only add
-    journeys, never remove them.
+    Cost is by mode, which matters more than it looks. Pricing an 8-mile access
+    leg as a walk would have the rider set off three and a half hours before
+    the train they are meant to catch, and the departure enumeration would then
+    look for boardings three and a half hours out. Pricing it as a drive (~13
+    min) reproduces what AZ3's graph search does: leave home at 21:15,
+    rideshare to the station, board at 21:28.
     """
     if endpoint.kind == "stop":
         stop = router.stops.get(endpoint.stop_id)
@@ -247,17 +140,18 @@ def build_long_access_seeds(
     else:
         lat, lon, label = endpoint.lat, endpoint.lon, "address pin"
 
-    k = k or CONFIG.LONG_ACCESS_K
-    max_r = float(max_radius_m or CONFIG.LONG_ACCESS_MAX_M)
-    ride_threshold_m = float(CONFIG.LONG_ACCESS_RIDE_THRESHOLD_M)
-    drive_speed = max(float(CONFIG.LONG_ACCESS_DRIVE_SPEED_MPS), 0.1)
-    walk_speed = max(float(CONFIG.WALK_SPEED_MPS), 0.1)
+    radius_m = max(1.0, float(radius_m))
+    ride_threshold_m = max(0.0, float(settings.ride_threshold_m))
+    walk_speed = max(CONFIG.WALK_SPEED_MPS, 0.1)
+    drive_speed = max(CONFIG.DRIVE_SPEED_MPS, 0.1)
+    cap = max(1, int(CONFIG.MAX_SEEDS_CEILING))
 
-    # Closest distance per candidate stop, from both the K-NN pass (local
-    # access) and the route-coverage pass (the closest stop of every distinct
-    # route in range — this is what actually reaches a far BART station).
-    nearest = router.nearest_stops(lat, lon, k, max_r)
-    coverage = router.stops_covering_routes_within(lat, lon, max_r)
+    # K scales with the radius rather than being configured: a wider search is
+    # only useful if it is allowed to return the extra stops it finds.
+    k = max(8, min(cap, int(radius_m / 200.0)))
+
+    nearest = router.nearest_stops(lat, lon, k, radius_m)
+    coverage = router.stops_covering_routes_within(lat, lon, radius_m)
 
     distance_by_stop: Dict[str, float] = {}
     for sid, d_m, _walk_s in list(nearest) + list(coverage):
@@ -265,37 +159,55 @@ def build_long_access_seeds(
         if prev is None or d_m < prev:
             distance_by_stop[sid] = d_m
 
-    # Trim by DISTANCE, not by cost: a drive-priced 6 mi stop is "cheaper" in
-    # seconds than a walk-priced 1 km one, so a cost-based trim would evict the
-    # nearby stops first — exactly backwards.
-    cap = max(1, int(CONFIG.LONG_ACCESS_MAX_SEEDS))
+    # Trim by DISTANCE, never by cost: a drive-priced 6-mile stop is "cheaper"
+    # in seconds than a walk-priced 1 km one, so a cost-based trim evicts the
+    # near stops first — exactly backwards.
     ordered = sorted(distance_by_stop.items(), key=lambda kv: kv[1])[:cap]
 
     seeds: Dict[str, int] = {}
     ride_access_stop_ids: set = set()
-    far_count = 0
     for sid, d_m in ordered:
         if d_m > ride_threshold_m:
             seeds[sid] = max(1, int(d_m / drive_speed))
             ride_access_stop_ids.add(sid)
-            far_count += 1
         else:
             seeds[sid] = max(0, int(d_m / walk_speed))
 
-    # Merge the already-tried near seeds back in at their original (walk) cost.
-    for sid, cost in (base_seeds or {}).items():
-        existing = seeds.get(sid)
-        if existing is None or int(cost) < existing:
-            seeds[sid] = int(cost)
-        ride_access_stop_ids.discard(sid)
+    # The picked node always stays seeded at zero cost: the rider is standing
+    # on it, and a fallback must never quietly move them somewhere else.
+    if endpoint.kind == "stop" and anchor_stop_first:
+        seeds[endpoint.stop_id] = 0
+        ride_access_stop_ids.discard(endpoint.stop_id)
 
     print(
-        f"[long-access] {label} ({lat:.5f},{lon:.5f}) "
-        f"seeds={len(seeds)} (ride-access={far_count}) "
-        f"radius_m={int(max_r)} ride_threshold_m={int(ride_threshold_m)}"
+        f"[seeds] {label} ({lat:.5f},{lon:.5f}) radius_m={int(radius_m)} "
+        f"k={k} nearest={len(nearest)} route_coverage={len(coverage)} "
+        f"seeds={len(seeds)} ride_access={len(ride_access_stop_ids)}"
     )
-
     return seeds, ride_access_stop_ids
+
+
+def build_seeds(endpoint: EndPoint, router, settings: Optional[RuntimeSettings] = None,
+                *, radius_m: Optional[float] = None) -> Dict[str, int]:
+    """
+    First-attempt seeds.
+
+    A picked node seeds as itself alone: the rider chose that stop, and the
+    engine still relaxes footpaths from it, so same-system-node siblings are
+    reached without inventing a walk. Only if that yields nothing does the
+    caller escalate up the radius ladder.
+    """
+    settings = settings or DEFAULT_SETTINGS
+    if endpoint.kind == "stop":
+        if endpoint.stop_id not in router.stops:
+            raise ValueError(f"Unknown stop: {endpoint.stop_id}")
+        return {endpoint.stop_id: 0}
+
+    seeds, _ride = build_access_seeds(
+        endpoint, router, settings,
+        radius_m if radius_m is not None else settings.access_start_radius_m,
+    )
+    return seeds
 
 
 # --------------------------------------------------------------------------- #
@@ -399,7 +311,7 @@ async def compute_driving_leg(
         print(f"[address] OSRM drive failed ({straight_dist_m:.0f}m): {exc}; using straight line.")
 
     return {
-        "duration_s": straight_dist_m / max(CONFIG.LONG_ACCESS_DRIVE_SPEED_MPS, 0.1),
+        "duration_s": straight_dist_m / max(CONFIG.DRIVE_SPEED_MPS, 0.1),
         "distance_m": straight_dist_m,
         "shape": [[from_lat, from_lon], [to_lat, to_lon]],
         "source": "haversine",
@@ -414,12 +326,22 @@ def _walk_seconds_if_reachable(
     from_lon: float,
     to_lat: float,
     to_lon: float,
+    settings: Optional[RuntimeSettings] = None,
 ) -> Optional[int]:
-    """Walk seconds from a stop to the destination pin, or None if beyond cap."""
+    """
+    Walk seconds from a stop to the destination pin, or None if that walk is
+    too long to be worth replacing the final transit leg with.
+
+    The bound is the rider's own on-demand threshold: a walk longer than the
+    point at which AZ3 would offer a ride is not a simplification, it is a
+    worse journey.
+    """
+    settings = settings or DEFAULT_SETTINGS
+    walk_speed = max(CONFIG.WALK_SPEED_MPS, 0.1)
     dist_m = haversine_km(from_lat, from_lon, to_lat, to_lon) * 1000.0
-    if dist_m > float(CONFIG.ADDRESS_ACCESS_WALK_MAX_M):
+    if dist_m / walk_speed > float(settings.ondemand_walk_threshold_sec):
         return None
-    return max(1, int(dist_m / max(CONFIG.WALK_SPEED_MPS, 0.1)))
+    return max(1, int(dist_m / walk_speed))
 
 
 def simplify_journey_destination_egress(
@@ -427,6 +349,7 @@ def simplify_journey_destination_egress(
     dest_lat: float,
     dest_lon: float,
     stops,
+    settings: Optional[RuntimeSettings] = None,
 ) -> dict:
     """
     If the rider can walk from an earlier stop to the destination pin, drop
@@ -456,7 +379,7 @@ def simplify_journey_destination_egress(
         if stop is None:
             continue
 
-        walk_s = _walk_seconds_if_reachable(stop.lat, stop.lon, dest_lat, dest_lon)
+        walk_s = _walk_seconds_if_reachable(stop.lat, stop.lon, dest_lat, dest_lon, settings)
         if walk_s is None:
             continue
 
@@ -494,16 +417,25 @@ def simplify_journeys_destination_egress(
     dest_lat: float,
     dest_lon: float,
     stops,
+    settings: Optional[RuntimeSettings] = None,
 ) -> List[dict]:
     if not journeys:
         return []
     return [
-        simplify_journey_destination_egress(j, dest_lat, dest_lon, stops)
+        simplify_journey_destination_egress(j, dest_lat, dest_lon, stops, settings)
         for j in journeys
     ]
 
 
 def _journey_identity_key(journey: dict) -> tuple:
+    """
+    What makes two journeys the same journey.
+
+    Arrival time and transfer count are part of the key, not just the trips and
+    the departure. Without them, two genuinely different journeys collide
+    whenever their legs carry no trip ids — and the de-duplication then deletes
+    a real alternative rather than a duplicate.
+    """
     legs = journey.get("legs") or []
     transit = tuple(
         leg.get("trip_id") or leg.get("from_stop_id")
@@ -511,35 +443,92 @@ def _journey_identity_key(journey: dict) -> tuple:
         if leg.get("type") == "transit"
     )
     first_dep = legs[0].get("departure_time") if legs else None
-    return (first_dep, transit, journey.get("target_stop_id"))
+    return (
+        first_dep,
+        transit,
+        journey.get("target_stop_id"),
+        journey.get("arrival_time"),
+        journey.get("num_transfers"),
+    )
 
 
-def filter_prefer_fewer_transfers(journeys: List[dict]) -> List[dict]:
+def journey_walk_seconds(journey: dict) -> int:
     """
-    Drop multi-transfer journeys when a fewer-transfer option arrives within
-    TRANSFER_PREFERENCE_BUFFER_SEC (default 15 min) — matches Google Maps
-    tendency to show walk-to-destination instead of a redundant last leg.
+    Total time the rider spends on their own feet: the access leg, the egress
+    leg, and every walking transfer in between.
+
+    An access or egress leg covered by a rideshare is not walking and does not
+    count — that is the whole point of converting it.
+    """
+    total = 0
+    if journey.get("source_access_mode") != "car":
+        total += int(journey.get("source_walk_seconds", 0) or 0)
+    if journey.get("target_access_mode") != "car":
+        total += int(journey.get("target_walk_seconds", 0) or 0)
+    for leg in journey.get("legs") or []:
+        if leg.get("type") == "transit":
+            continue
+        duration = int(leg.get("arrival_time", 0)) - int(leg.get("departure_time", 0))
+        if duration < 0:
+            duration += CONFIG.SECONDS_PER_DAY
+        total += duration
+    return total
+
+
+def rank_journeys(journeys: List[dict]) -> List[dict]:
+    """
+    Keep every journey a rider could reasonably prefer, ordered so the one they
+    most likely want is first.
+
+    This replaces a rule that dropped any multi-transfer journey whenever a
+    simpler one arrived within 15 minutes. That rule threw away the exact
+    option it was most important to keep: a direct trip stranding the rider
+    with a 20-minute walk at each end loses to a one-transfer trip that drops
+    them at the door, and the 15-minute cutoff deleted the second one for
+    arriving slightly later.
+
+    A journey now survives unless another beats it on ALL of departure time,
+    arrival time, transfer count and time spent walking — genuinely no worse in
+    any way a rider measures, and better in at least one. Survivors are ordered
+    fewest-transfers first, then earliest arrival, so the simplest option still
+    leads.
+
+    Departure time belongs in that comparison. Without it, two identical
+    journeys an hour apart would dominate each other and the rider would be
+    shown a single departure instead of the timetable they asked for: leaving
+    later is itself a benefit, so a journey is only beaten by one that leaves
+    no earlier.
     """
     if not journeys:
         return []
 
-    buffer_sec = max(0, int(CONFIG.TRANSFER_PREFERENCE_BUFFER_SEC))
-    ordered = sorted(
-        journeys,
-        key=lambda j: (j.get("num_transfers", 99), j.get("arrival_time", 0)),
-    )
-    kept: List[dict] = []
-    for j in ordered:
-        nt = int(j.get("num_transfers", 0))
-        arr = int(j.get("arrival_time", 0))
-        dominated = any(
-            int(k.get("num_transfers", 0)) < nt
-            and int(k.get("arrival_time", 0)) <= arr + buffer_sec
-            for k in kept
+    def departure_of(j: dict) -> int:
+        legs = j.get("legs") or []
+        return int(legs[0].get("departure_time", 0)) if legs else 0
+
+    scored = [
+        (
+            j,
+            departure_of(j),
+            int(j.get("arrival_time", 0)),
+            int(j.get("num_transfers", 0)),
+            journey_walk_seconds(j),
         )
-        if dominated:
-            continue
-        kept.append(j)
+        for j in journeys
+    ]
+
+    kept: List[dict] = []
+    for j, dep, arr, nt, walk in scored:
+        dominated = False
+        for other, o_dep, o_arr, o_nt, o_walk in scored:
+            if other is j:
+                continue
+            if (o_dep >= dep and o_arr <= arr and o_nt <= nt and o_walk <= walk
+                    and (o_dep > dep or o_arr < arr or o_nt < nt or o_walk < walk)):
+                dominated = True
+                break
+        if not dominated:
+            kept.append(j)
 
     # De-duplicate identical simplified / original pairs.
     seen: set = set()
@@ -550,7 +539,14 @@ def filter_prefer_fewer_transfers(journeys: List[dict]) -> List[dict]:
             continue
         seen.add(key)
         unique.append(j)
+
+    unique.sort(key=lambda j: (int(j.get("num_transfers", 0)),
+                               int(j.get("arrival_time", 0))))
     return unique
+
+
+# Kept under the old name so existing callers keep working.
+filter_prefer_fewer_transfers = rank_journeys
 
 
 def annotate_journey_walk_seconds(
@@ -559,6 +555,7 @@ def annotate_journey_walk_seconds(
     target_seeds: Dict[str, int],
     source_ride_stop_ids: Optional[set] = None,
     target_ride_stop_ids: Optional[set] = None,
+    settings: Optional[RuntimeSettings] = None,
 ) -> None:
     """
     Fill source_walk_seconds / target_walk_seconds on each journey in place,
@@ -575,7 +572,7 @@ def annotate_journey_walk_seconds(
     `compute_accurate_endpoint_walks` below overwrites these with real OSRM
     walking-route values for the legs actually shown to the rider.
     """
-    threshold = CONFIG.ONDEMAND_WALK_THRESHOLD_SEC
+    threshold = (settings or DEFAULT_SETTINGS).ondemand_walk_threshold_sec
     source_ride_stop_ids = source_ride_stop_ids or set()
     target_ride_stop_ids = target_ride_stop_ids or set()
     for journey in journeys:
@@ -598,15 +595,17 @@ def annotate_journey_walk_seconds(
         if egress_stop and egress_stop in target_ride_stop_ids:
             journey["target_access_mode"] = "car"
             journey["offer_post_transit_ride_on_demand"] = True
-        if CONFIG.ONDEMAND_RIDE_ENABLED:
-            journey["source_ondemand_recommended"] = (
-                journey.get("source_access_mode") == "car"
-                or journey.get("source_walk_seconds", 0) >= threshold
-            )
-            journey["target_ondemand_recommended"] = (
-                journey.get("target_access_mode") == "car"
-                or journey.get("target_walk_seconds", 0) >= threshold
-            )
+        # Purely additive metadata: nothing is dropped and no ride is
+        # fabricated, AZ3 just gets told when a walk is long enough that
+        # offering a ride instead is the better rider experience.
+        journey["source_ondemand_recommended"] = (
+            journey.get("source_access_mode") == "car"
+            or journey.get("source_walk_seconds", 0) >= threshold
+        )
+        journey["target_ondemand_recommended"] = (
+            journey.get("target_access_mode") == "car"
+            or journey.get("target_walk_seconds", 0) >= threshold
+        )
 
 
 async def compute_accurate_endpoint_walks(
@@ -759,24 +758,39 @@ async def postprocess_address_destination_journeys(
     stops,
     source_ride_stop_ids: Optional[set] = None,
     target_ride_stop_ids: Optional[set] = None,
+    settings: Optional[RuntimeSettings] = None,
 ) -> dict:
-    """Simplify egress walks, prefer fewer transfers, re-annotate walk seconds
-    (straight-line first, then real OSRM for the address-pin legs)."""
+    """
+    Simplify egress walks, annotate walking time, rank, then measure the
+    surviving endpoint legs on the real road network.
+
+    Order matters here. Walk seconds are annotated BEFORE ranking because
+    ranking compares journeys on how much walking they involve — running it
+    first (as this used to) meant every journey looked like it had zero
+    walking, and the walk criterion did nothing. Accurate OSRM measurement
+    stays last so it only runs for journeys that survived.
+    """
+    settings = settings or DEFAULT_SETTINGS
     journeys = result.get("journeys") or []
+
     if dst_ep.kind == "coords":
         before = len(journeys)
         journeys = simplify_journeys_destination_egress(
-            journeys, dst_ep.lat, dst_ep.lon, stops
+            journeys, dst_ep.lat, dst_ep.lon, stops, settings
         )
-        journeys = filter_prefer_fewer_transfers(journeys)
-        after = len(journeys)
-        if after != before:
-            print(f"[egress] journeys {before} -> {after} after simplification")
+        if len(journeys) != before:
+            print(f"[egress] journeys {before} -> {len(journeys)} after simplification")
 
     annotate_journey_walk_seconds(
         journeys, source_seeds, target_seeds,
-        source_ride_stop_ids, target_ride_stop_ids,
+        source_ride_stop_ids, target_ride_stop_ids, settings,
     )
+
+    before = len(journeys)
+    journeys = rank_journeys(journeys)
+    if len(journeys) != before:
+        print(f"[rank] journeys {before} -> {len(journeys)} after dominance filter")
+
     await compute_accurate_endpoint_walks(
         journeys, src_ep, dst_ep, stops, source_seeds, target_seeds,
         source_ride_stop_ids, target_ride_stop_ids,

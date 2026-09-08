@@ -1,31 +1,39 @@
 """
 Central configuration layer for the RAPTOR transit router.
 
-Every tunable value that used to be hardcoded across the engine / server now lives
-here and can be overridden via environment variables (or a backend/.env file).
+Two tiers, deliberately separated:
 
-Design goals:
-  * One source of truth for all magic numbers (penalties, buffers, windows, radii).
-  * Safe, typed parsing with sensible production defaults.
-  * Zero external dependencies (a tiny .env loader is included).
+  * ``Config`` — deployment facts and engine physics. Ports, URLs, credentials,
+    walking speed, the A* speed bound. These are properties of the machine or
+    of the world, not policy, and nobody tunes them per search.
+
+  * ``RuntimeSettings`` — search policy: how far a rider will travel to reach
+    transit, how long a walk may be before it becomes a rideshare, how many
+    transfers are acceptable. AZ3 owns these (Database Control page, stored in
+    globalConfig.json) and sends them with each query. The values here are
+    only the fallback for when a caller says nothing.
+
+The split exists because the same numbers used to live in two places — AZ3's
+globalConfig.json and this file's .env — and drifted. RAPTOR was searching
+7.5 miles for a hub while AZ3 believed it was searching 15. Anything a
+product person might want to change now travels with the request instead of
+being duplicated here.
+
+Zero external dependencies (a tiny .env loader is included).
 """
 
 import os
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any, Mapping, Optional
+
 from pytz import timezone
 
 CALIF_TZ = timezone("America/Los_Angeles")
 BACKEND_DIR = Path(__file__).resolve().parent
 
-
-def _resolve_gtfs_data_dir() -> Path:
-    """GTFS directory next to server.py (override with RAPTOR_DATA_DIR)."""
-    raw = os.environ.get("RAPTOR_DATA_DIR", "").strip()
-    if raw:
-        candidate = Path(raw)
-        return candidate if candidate.is_absolute() else BACKEND_DIR / candidate
-    return BACKEND_DIR / "gtfs_data"
+MILES_TO_M = 1609.344
 
 
 def _resolve_carpool_persist_path() -> Path:
@@ -43,15 +51,11 @@ def _load_dotenv() -> None:
     """
     Read backend/.env into os.environ.
 
-    Behaviour:
-      * In DEV (default) the .env file OVERRIDES any value already present in
-        the shell environment. This makes "edit .env -> restart" the obvious,
-        always-works dev loop (otherwise a stale shell variable from a
-        previous run silently shadows the new .env value, which is exactly
-        the trap we hit before).
-      * To restore strict-production "env-vars win" semantics, set
-        RAPTOR_ENV_FILE_OVERRIDES=false in the real environment BEFORE
-        importing config.
+    In DEV (default) the .env file OVERRIDES any value already present in the
+    shell environment, so "edit .env -> restart" always works and a stale shell
+    variable cannot silently shadow the new value. Set
+    RAPTOR_ENV_FILE_OVERRIDES=false for strict production "env-vars win"
+    semantics (see .env.production).
     """
     env_path = os.path.join(os.path.dirname(__file__), ".env")
     if not os.path.exists(env_path):
@@ -76,7 +80,6 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
-GTFS_DATA_DIR = _resolve_gtfs_data_dir()
 CARPOOL_PERSIST_PATH = _resolve_carpool_persist_path()
 
 
@@ -123,261 +126,86 @@ def _default_pg_sslmode() -> str:
 
 
 class Config:
-    """Immutable-ish container for all runtime configuration."""
+    """Deployment facts and engine physics. Not search policy — see RuntimeSettings."""
 
-    # ----- Paths / server ------------------------------------------------- #
-    DATA_DIR: str = str(GTFS_DATA_DIR)
+    # ----- Server --------------------------------------------------------- #
     HOST: str = _get_str("RAPTOR_HOST", "127.0.0.1")
     PORT: int = _get_int("RAPTOR_PORT", 5003)
     CORS_ORIGINS: str = _get_str("RAPTOR_CORS_ORIGINS", "*")
 
-    # ----- OSRM endpoints ----------------------------------------------- #
+    # ----- OSRM endpoints ------------------------------------------------- #
     OSRM_DRIVING_URL: str = _get_str("OSRM_DRIVING_URL", "http://127.0.0.1:5000")
     OSRM_WALKING_URL: str = _get_str("OSRM_WALKING_URL", "http://127.0.0.1:5001")
     OSRM_TIMEOUT_SEC: float = _get_float("OSRM_TIMEOUT_SEC", 30.0)
     OSRM_CACHE_SIZE: int = _get_int("OSRM_CACHE_SIZE", 4096)
+    # Measure the pin<->stop legs on the real road network. Off falls back to
+    # straight-line distance, which under-reports every walk.
+    ADDRESS_OSRM_WALK_ENABLED: bool = _get_bool("RAPTOR_ADDRESS_OSRM_WALK_ENABLED", True)
 
-    # ----- Carpool -------------------------------------------------------- #
+    # ----- Physics -------------------------------------------------------- #
+    # Walking pace, ~4 km/h. A property of people, not a preference.
+    WALK_SPEED_MPS: float = _get_float("RAPTOR_WALK_SPEED_MPS", 1.1)
+    # Upper bound on how fast ANY vehicle in the network moves, used by the A*
+    # admissibility test. It must over-estimate to stay correct: if this were
+    # ever slower than a real vehicle the heuristic would prune valid journeys.
+    # 36 m/s = 130 km/h, comfortably above BART's top speed.
+    ASTAR_MAX_SPEED_MPS: float = _get_float("RAPTOR_ASTAR_MAX_SPEED_MPS", 36.0)
+    # Seed-time drive estimate (~30 mph) for ranking long-access candidates.
+    # The leg actually shown to the rider is re-measured with OSRM driving.
+    DRIVE_SPEED_MPS: float = _get_float("RAPTOR_DRIVE_SPEED_MPS", 13.4)
+
+    # ----- Carpool infrastructure ----------------------------------------- #
     CARPOOL_ENABLED: bool = _get_bool("CARPOOL_ENABLED", True)
-    # Half-width of the corridor (perpendicular distance) used to pick up
-    # GTFS stops along a driver route.  Sweet spot per benchmarks:
-    #   250 m  -> high precision, fewer matches  (dense urban)
-    #   500 m  -> balanced (DEFAULT)
-    #   1000 m -> high coverage, can over-stop on highways
     CARPOOL_CORRIDOR_BUFFER_M: float = _get_float("CARPOOL_CORRIDOR_BUFFER_M", 500.0)
     # Max corridor stops (origin + dest always included). 0 = all GTFS stops on route.
     CARPOOL_MAX_CORRIDOR_STOPS: int = _get_int("CARPOOL_MAX_CORRIDOR_STOPS", 0)
-    # Seconds the driver dwells at each pickup point.
-    CARPOOL_STOP_DWELL_SEC: int = _get_int("CARPOOL_STOP_DWELL_SEC", 30)
-    CARPOOL_DEFAULT_SEATS: int = _get_int("CARPOOL_DEFAULT_SEATS", 4)
-    # Driver flexibility: if a passenger reaches the pickup AFTER the carpool's
-    # scheduled departure, the driver waits up to this many seconds. The whole
-    # downstream schedule then shifts by that wait (shown as a delay).
-    CARPOOL_MAX_WAIT_SEC: int = _get_int("CARPOOL_MAX_WAIT_SEC", 600)
-    # On-disk persistence (JSON). Cleared on each server start by default.
-    CARPOOL_PERSIST_PATH: str = str(CARPOOL_PERSIST_PATH)
-    CARPOOL_CLEAR_ON_STARTUP: bool = _get_bool("CARPOOL_CLEAR_ON_STARTUP", True)
     # Speed fallback if OSRM is unreachable (km/h).
     CARPOOL_FALLBACK_KMH: float = _get_float("CARPOOL_FALLBACK_KMH", 32.0)
+    CARPOOL_PERSIST_PATH: str = str(CARPOOL_PERSIST_PATH)
+    CARPOOL_CLEAR_ON_STARTUP: bool = _get_bool("CARPOOL_CLEAR_ON_STARTUP", True)
 
-    # ----- Departure / "leave now" --------------------------------------- #
-    # When True the search departs at the current California wall-clock time.
+    # ----- Departure / "leave now" ---------------------------------------- #
+    # Only used by the standalone Raptor frontend. AZ3 always sends an explicit
+    # departure and window, which take precedence over everything here.
     LEAVE_NOW: bool = _get_bool("RAPTOR_LEAVE_NOW", True)
-    # Fallback / override departure ("HH:MM:SS") used when LEAVE_NOW is False.
     DEFAULT_DEPARTURE: str = _get_str("RAPTOR_DEFAULT_DEPARTURE", "21:00:00")
-
-    # ----- Dynamic time window (search-space reduction) ------------------- #
-    # Leave-now mode: Range RAPTOR enumerates journeys whose FIRST transit
-    # departure falls in [anchor - BEFORE, anchor + AFTER] where anchor is
-    # current California time floored to the hour when ROUND_DOWN_TO_HOUR=true.
-    #
-    # Fixed / user-entered departure: window is exactly [departure, departure + 1h].
-    # Example: departure 08:15 -> search window 08:15 - 09:15.
-    TIME_WINDOW_BEFORE_SEC: int = _get_int("RAPTOR_WINDOW_BEFORE_SEC", 3600)   # 1 hour
-    TIME_WINDOW_AFTER_SEC: int = _get_int("RAPTOR_WINDOW_AFTER_SEC", 7200)     # 2 hours
+    TIME_WINDOW_BEFORE_SEC: int = _get_int("RAPTOR_WINDOW_BEFORE_SEC", 3600)
+    TIME_WINDOW_AFTER_SEC: int = _get_int("RAPTOR_WINDOW_AFTER_SEC", 7200)
     FIXED_DEPARTURE_WINDOW_SEC: int = _get_int("RAPTOR_FIXED_DEPARTURE_WINDOW_SEC", 3600)
-
-    # Anchor the window on California time floored to the hour, then apply
-    # BEFORE/AFTER around that anchor (not around raw now).
     ROUND_DOWN_TO_HOUR: bool = _get_bool("RAPTOR_ROUND_DOWN_TO_HOUR", True)
 
-    # Cap on distinct source departures evaluated per query (Range RAPTOR is
-    # incremental, so each extra departure is cheap, but this bounds worst case).
-    MAX_DEPARTURES: int = _get_int("RAPTOR_MAX_DEPARTURES", 60)
+    # ----- Safety valves (not tuning knobs) -------------------------------- #
+    # The round loop terminates on its own: it stops when a round improves
+    # nothing, and the k+1 rule stops it one level past the best journey found.
+    # These caps exist so a pathological feed cannot spin forever. If you find
+    # yourself lowering them to make searches faster, the fix is elsewhere.
+    MAX_ROUNDS_CEILING: int = _get_int("RAPTOR_MAX_ROUNDS_CEILING", 12)
+    MAX_DEPARTURES_CEILING: int = _get_int("RAPTOR_MAX_DEPARTURES_CEILING", 60)
+    MAX_SEEDS_CEILING: int = _get_int("RAPTOR_MAX_SEEDS_CEILING", 120)
 
-    # ----- TESTING ONLY: fixed search window -------------------------------- #
-    # When enabled, ignores LEAVE_NOW / ROUND_DOWN_TO_HOUR and uses a fixed
-    # [START, END] window for every query. Set RAPTOR_TEST_FIXED_WINDOW=false
-    # (or delete this block from .env) to restore dynamic current-time windows.
-    TEST_FIXED_WINDOW_ENABLED: bool = _get_bool("RAPTOR_TEST_FIXED_WINDOW", False)
-    TEST_WINDOW_START: str = _get_str("RAPTOR_TEST_WINDOW_START", "17:00:00")
-    TEST_WINDOW_END: str = _get_str("RAPTOR_TEST_WINDOW_END", "20:00:00")
-
-    # ----- RAPTOR core ---------------------------------------------------- #
-    # Hard cap on vehicle changes (train <-> carpool <-> train). Walks do not
-    # count as transfers. 2 transfers => at most 3 transit legs per journey.
-    # We keep the cap high (any reachable journey beats no journey at all)
-    # and rely on EARLY_STOP_FIRST_JOURNEY to terminate as soon as the
-    # destination is reached so longer multi-transfer scans are skipped.
-    MAX_TRANSFERS: int = _get_int("RAPTOR_MAX_TRANSFERS", 20)
-    MAX_ROUNDS: int = _get_int("RAPTOR_MAX_ROUNDS", 22)          # upper bound on RAPTOR rounds
-    TRANSFER_BUFFER_SEC: int = _get_int("RAPTOR_TRANSFER_BUFFER_SEC", 120)
-
-    # ----- Rider transit time (per-stop access/egress buffer) ------------- #
-    # Minutes a rider needs to get from the platform/entrance to actually
-    # board a vehicle at a stop, or from alighting to fully exit it. Sourced
-    # per-stop from AZ3's `node_templates.rider_transit_time` (joined via
-    # `agency_nodes.node_template_id`). This is the SQL fallback used only
-    # when a stop has no matching node_template row — mirrors node_templates'
-    # own "Default Node Template" (5 minutes), so behaviour stays identical
-    # to AZ3's Neo4j graph search even for nodes missing a template.
+    # ----- Rider transit time --------------------------------------------- #
+    # Fallback for stops with no node_template row. Mirrors AZ3's own
+    # "Default Node Template" (5 minutes) so behaviour matches the graph search.
     DEFAULT_RIDER_TRANSIT_TIME_MIN: int = _get_int("RAPTOR_DEFAULT_RIDER_TRANSIT_TIME_MIN", 5)
 
-    # Per-departure round termination: as soon as ANY journey to ANY target
-    # seed is found at round k, skip rounds k+1..MAX_ROUNDS for that departure.
-    # The user explicitly prefers fewer-transfer journeys even if a deeper
-    # search might find a faster one (and the rounds we skip are the slow part
-    # of RAPTOR). Disable to get the strict Pareto-optimal multi-round sweep.
-    EARLY_STOP_FIRST_JOURNEY: bool = _get_bool("RAPTOR_EARLY_STOP_FIRST_JOURNEY", True)
-    # Optional safety buffer: keep scanning this many extra rounds after the
-    # first journey is found (catches the occasional faster-but-deeper option
-    # without blowing up the search). 0 = strict early stop.
-    EARLY_STOP_EXTRA_ROUNDS: int = _get_int("RAPTOR_EARLY_STOP_EXTRA_ROUNDS", 0)
+    # ----- Service day ----------------------------------------------------- #
+    # Explicit YYYYMMDD override for which day's schedule to load; empty => today.
+    SERVICE_DATE: str = _get_str("RAPTOR_SERVICE_DATE", "")
 
-    # How many distinct carpool+transit combination journeys to return.
-    MAX_CARPOOL_JOURNEY_OPTIONS: int = _get_int("RAPTOR_MAX_CARPOOL_OPTIONS", 3)
+    # ----- Query result cache ---------------------------------------------- #
+    QUERY_CACHE_ENABLED: bool = _get_bool("RAPTOR_QUERY_CACHE_ENABLED", True)
+    QUERY_CACHE_TTL_SEC: int = _get_int("RAPTOR_QUERY_CACHE_TTL_SEC", 60)
+    QUERY_CACHE_SIZE: int = _get_int("RAPTOR_QUERY_CACHE_SIZE", 512)
 
-    @classmethod
-    def effective_max_rounds(cls) -> int:
-        """RAPTOR rounds = max transfers + 1 (one transit leg per round)."""
-        return min(cls.MAX_ROUNDS, cls.MAX_TRANSFERS + 1)
-
-    # A* style geometric pruning of the marked-stop frontier.
-    ENABLE_ASTAR_PRUNING: bool = _get_bool("RAPTOR_ENABLE_ASTAR", True)
-    ASTAR_MAX_SPEED_MPS: float = _get_float("RAPTOR_ASTAR_MAX_SPEED_MPS", 36.0)
-
-    # ----- Footpaths / walking ------------------------------------------- #
-    WALK_SPEED_MPS: float = _get_float("RAPTOR_WALK_SPEED_MPS", 1.1)        # ~4 km/h
-    MAX_WALK_DISTANCE_M: float = _get_float("RAPTOR_MAX_WALK_DISTANCE_M", 800.0)
-    # Reject journeys containing a single walking leg longer than this.
-    MAX_WALK_LEG_SEC: int = _get_int("RAPTOR_MAX_WALK_LEG_SEC", 900)
-
-    # ----- On-demand ride recommendation ---------------------------------- #
-    # Mirrors AZ3's graph-search behaviour: when an access/egress walk leg
-    # (address-pin walk OR node-fallback walk, see NODE_FALLBACK_* below)
-    # exceeds this duration, the leg is flagged so the caller (AZ3 / the
-    # frontend) can offer an on-demand ride instead of / alongside walking.
-    # Purely additive metadata - no journey is dropped, no ride is fabricated.
-    ONDEMAND_RIDE_ENABLED: bool = _get_bool("RAPTOR_ONDEMAND_RIDE_ENABLED", True)
-    ONDEMAND_WALK_THRESHOLD_SEC: int = _get_int("RAPTOR_ONDEMAND_WALK_THRESHOLD_SEC", 900)
-
-    # ----- Address / coordinate-based queries ---------------------------- #
-    # When the user pins an address, RAPTOR seeds at the K nearest stops
-    # within NEAREST_STOPS_MAX_RADIUS_M and (later) walks the road network
-    # to the chosen entry stop via OSRM.
-    #
-    # We INTENTIONALLY allow very long pin->stop walks (up to ~25 mi / 40 km)
-    # so that an address with no nearby transit can still seed the search.
-    # The Pareto filter prefers short-walk journeys when they exist; the long
-    # walks only "win" when no closer option leads anywhere — exactly the
-    # graph-DB behaviour the user is matching.
-    NEAREST_STOPS_K: int = _get_int("RAPTOR_NEAREST_STOPS_K", 12)
-    NEAREST_STOPS_MAX_RADIUS_M: float = _get_float("RAPTOR_NEAREST_STOPS_MAX_RADIUS_M", 40000.0)
-    # Progressive radius tiers (metres). build_seeds() tries each tier in turn
-    # and stops at the first tier that returns >= K stops — keeps dense-urban
-    # queries fast while still letting sparse rural pins reach far stations.
-    # Comma-separated string of integers (metres), ascending.
-    NEAREST_STOPS_TIERS_M: str = _get_str(
-        "RAPTOR_NEAREST_STOPS_TIERS_M",
-        "1200,2500,5000,10000,20000,40000",
-    )
-    # ----- Address-mode access walk cap (origin + destination) --------- #
-    # Hard cap on the pin<->stop walk when the endpoint is an address (NOT
-    # an agency node). Also drives the "route coverage" seed strategy:
-    # for every unique route that has a stop within this radius, seed the
-    # CLOSEST stop of that route. That way a direct-route option 4 miles
-    # away is never missed just because 12 closer stops exhausted the
-    # nearest-K search.
-    #
-    # NODE mode ignores this entirely: seeds are the picked node + its
-    # same-system-node siblings (via footpaths). No long access walk.
-    # 5 miles = 8046.72 m.
-    ADDRESS_ACCESS_WALK_MAX_M: float = _get_float("RAPTOR_ADDRESS_ACCESS_WALK_MAX_M", 8046.72)
-    # Hard cap on total address-mode seeds per side (safety valve for
-    # very dense areas where 5 mi contains hundreds of routes).
-    ADDRESS_ACCESS_MAX_SEEDS: int = _get_int("RAPTOR_ADDRESS_ACCESS_MAX_SEEDS", 60)
-    # After search, prefer fewer-transfer journeys when a simpler walk-to-
-    # destination option arrives within this many seconds of a multi-transfer
-    # alternative (Google Maps-style "just walk from the last stop").
-    TRANSFER_PREFERENCE_BUFFER_SEC: int = _get_int("RAPTOR_TRANSFER_PREFERENCE_BUFFER_SEC", 900)
-    # Use OSRM walking profile (if available) to compute the actual walking
-    # polyline / duration between the pin and entry/exit stops. Falls back to
-    # straight-line + WALK_SPEED_MPS otherwise.
-    ADDRESS_OSRM_WALK_ENABLED: bool = _get_bool("RAPTOR_ADDRESS_OSRM_WALK_ENABLED", True)
-
-    # ----- Node-mode fallback (nearby-node search) ------------------------ #
-    # NODE mode normally seeds only the picked stop (see build_seeds()). If
-    # that yields zero usable journeys, fall back to the same K-nearest +
-    # route-coverage technique address mode uses, anchored at the picked
-    # stop's own coordinates instead of a pin. Kept deliberately tighter than
-    # ADDRESS_ACCESS_WALK_MAX_M - the user picked this exact node, so a
-    # fallback should stay genuinely "nearby", not jump miles away.
-    NODE_FALLBACK_ENABLED: bool = _get_bool("RAPTOR_NODE_FALLBACK_ENABLED", True)
-    NODE_FALLBACK_K: int = _get_int("RAPTOR_NODE_FALLBACK_K", 8)
-    NODE_FALLBACK_WALK_MAX_M: float = _get_float("RAPTOR_NODE_FALLBACK_WALK_MAX_M", 3218.7)  # ~2 mi
-    NODE_FALLBACK_MAX_SEEDS: int = _get_int("RAPTOR_NODE_FALLBACK_MAX_SEEDS", 20)
-
-    # ----- Long-access fallback (address pin in a transit desert) --------- #
-    # AZ3's Neo4j graph search never limits a rider's access leg to walking
-    # distance. It resolves a Primary / Station / Hub node per side (the Hub
-    # radius is AZ3's global `hubNodeDistance`, 7.5 mi at the time of writing)
-    # and, when that pin->node leg is longer than the global
-    # `rideOnDemandTriggerDistanceThreshold` (5 mi), it re-measures the leg with
-    # the DRIVING profile and offers it as a rideshare instead of a walk.
-    #
-    # RAPTOR's address seeds stop at ADDRESS_ACCESS_WALK_MAX_M, so a pin with no
-    # transit inside that radius returns zero journeys while the graph search
-    # returns "rideshare 7.9 mi to West Dublin/Pleasanton BART, then BART".
-    # This fallback closes that gap: it re-seeds the pin side(s) out to
-    # LONG_ACCESS_MAX_M and prices every seed beyond LONG_ACCESS_RIDE_THRESHOLD_M
-    # as a DRIVE (that leg is a rideshare, not a walk), so the departure
-    # enumeration boards the rider ~13 minutes after they leave home rather than
-    # ~3 hours later.
-    #
-    # It runs ONLY after the normal search produced zero acceptable journeys, so
-    # the happy path costs exactly nothing. The expanded seed set is a superset
-    # of the normal one, so the retry can only ever find more journeys.
-    LONG_ACCESS_ENABLED: bool = _get_bool("RAPTOR_LONG_ACCESS_ENABLED", True)
-    # Keep in step with AZ3's `hubNodeDistance` (miles -> metres).
-    LONG_ACCESS_MAX_M: float = _get_float("RAPTOR_LONG_ACCESS_MAX_M", 12070.08)  # 7.5 mi
-    LONG_ACCESS_K: int = _get_int("RAPTOR_LONG_ACCESS_K", 12)
-    LONG_ACCESS_MAX_SEEDS: int = _get_int("RAPTOR_LONG_ACCESS_MAX_SEEDS", 40)
-    # Keep in step with AZ3's `rideOnDemandTriggerDistanceThreshold` (miles -> metres).
-    # Seeds farther than this are drive-priced and reported as ride-on-demand access.
-    LONG_ACCESS_RIDE_THRESHOLD_M: float = _get_float("RAPTOR_LONG_ACCESS_RIDE_THRESHOLD_M", 8046.72)  # 5 mi
-    # Seed-time drive speed estimate (~30 mph). Only used to rank/enumerate
-    # departures; the leg actually shown to the rider is re-measured with OSRM
-    # driving in compute_accurate_endpoint_walks (and again by AZ3).
-    LONG_ACCESS_DRIVE_SPEED_MPS: float = _get_float("RAPTOR_LONG_ACCESS_DRIVE_SPEED_MPS", 13.4)
-
-    @classmethod
-    def nearest_stops_tiers(cls) -> list:
-        """Parsed ascending tier list, capped by NEAREST_STOPS_MAX_RADIUS_M."""
-        try:
-            raw = [float(x.strip()) for x in cls.NEAREST_STOPS_TIERS_M.split(",") if x.strip()]
-        except ValueError:
-            raw = [1200.0, 2500.0, 5000.0, 10000.0, 20000.0, 40000.0]
-        cap = cls.NEAREST_STOPS_MAX_RADIUS_M
-        tiers = sorted({min(r, cap) for r in raw if r > 0})
-        if not tiers:
-            return [cap]
-        if tiers[-1] < cap:
-            tiers.append(cap)
-        return tiers
-
-    # ----- Google Places (address autocomplete proxy) -------------------- #
+    # ----- Google Places (address autocomplete proxy) ---------------------- #
     GOOGLE_MAPS_API_KEY: str = _get_str("GOOGLE_MAPS_API_KEY", "")
-    # Bias autocomplete to the GTFS feed region. SF Bay Area defaults.
     PLACES_BIAS_LAT: float = _get_float("RAPTOR_PLACES_BIAS_LAT", 37.7749)
     PLACES_BIAS_LON: float = _get_float("RAPTOR_PLACES_BIAS_LON", -122.4194)
     PLACES_BIAS_RADIUS_M: float = _get_float("RAPTOR_PLACES_BIAS_RADIUS_M", 100000.0)
     PLACES_REGION_CODE: str = _get_str("RAPTOR_PLACES_REGION_CODE", "us")
     PLACES_LANGUAGE_CODE: str = _get_str("RAPTOR_PLACES_LANGUAGE_CODE", "en")
 
-    # ----- Service-day filtering ----------------------------------------- #
-    SERVICE_DAY_FILTER: bool = _get_bool("RAPTOR_SERVICE_DAY_FILTER", True)
-    # Explicit YYYYMMDD override; empty => use today's CA date.
-    SERVICE_DATE: str = _get_str("RAPTOR_SERVICE_DATE", "")
-    # If the requested date is outside the feed's validity, snap to the nearest
-    # in-range date with the same weekday (handles stale GTFS feeds gracefully).
-    AUTO_SNAP_SERVICE_DATE: bool = _get_bool("RAPTOR_AUTO_SNAP_SERVICE_DATE", True)
-
-    # ----- Query result cache -------------------------------------------- #
-    QUERY_CACHE_ENABLED: bool = _get_bool("RAPTOR_QUERY_CACHE_ENABLED", True)
-    QUERY_CACHE_TTL_SEC: int = _get_int("RAPTOR_QUERY_CACHE_TTL_SEC", 60)
-    QUERY_CACHE_SIZE: int = _get_int("RAPTOR_QUERY_CACHE_SIZE", 512)
-
-    # ----- PostgreSQL (GTFS persistence) ---------------------------------- #
+    # ----- PostgreSQL (the only schedule source) --------------------------- #
     PG_HOST: str = _get_str("PG_HOST", "localhost")
     PG_PORT: int = _get_int("PG_PORT", 5432)
     PG_USER: str = _get_str("PG_USER", "postgres")
@@ -386,26 +214,19 @@ class Config:
     PG_SSLMODE: str = _default_pg_sslmode()
     PG_ECHO: bool = _get_bool("PG_ECHO", False)
 
-    # ----- 511.org GTFS API --------------------------------------------- #
+    # ----- 511.org GTFS API (feed sync only) -------------------------------- #
     TRANSIT_API_KEY: str = _get_str("TRANSIT_API_KEY", "")
 
-    # ----- Output formatting --------------------------------------------- #
     SECONDS_PER_DAY: int = 86400
 
-    @classmethod
-    def use_postgresql(cls) -> bool:
-        """Transit schedule is always loaded from AZ3 PostgreSQL at startup."""
-        return True
-
+    # ----- Time helpers ----------------------------------------------------- #
     @staticmethod
     def now_california() -> datetime:
-        """Current wall-clock time in America/Los_Angeles."""
         return datetime.now(CALIF_TZ)
 
     @classmethod
-    def today_california(cls) -> "date":
-        """Today's calendar date in California (used for GTFS service-day filtering)."""
-        from datetime import date
+    def today_california(cls):
+        """Service date to load (California). RAPTOR_SERVICE_DATE overrides today."""
         if cls.SERVICE_DATE:
             parsed = cls._parse_service_date(cls.SERVICE_DATE)
             if parsed is not None:
@@ -422,28 +243,17 @@ class Config:
 
     @staticmethod
     def now_seconds() -> int:
-        """Current California time expressed as seconds since midnight."""
         now = Config.now_california()
         return now.hour * 3600 + now.minute * 60 + now.second
 
     @classmethod
     def departure_seconds(cls) -> int:
-        """Resolve the departure time (seconds since midnight) for a new query."""
         if cls.LEAVE_NOW:
             return cls.now_seconds()
-        parts = cls.DEFAULT_DEPARTURE.split(":")
-        h = int(parts[0]) if len(parts) > 0 else 0
-        m = int(parts[1]) if len(parts) > 1 else 0
-        s = int(parts[2]) if len(parts) > 2 else 0
-        return h * 3600 + m * 60 + s
+        return cls._hms_to_seconds(cls.DEFAULT_DEPARTURE)
 
     @classmethod
-    def anchor_seconds(cls, departure_seconds: int | None = None) -> int:
-        """
-        Window anchor: the current time (or fixed departure) optionally floored
-        to the start of the hour. Pass departure_seconds to anchor on an
-        explicit user-chosen departure instead of the server default.
-        """
+    def anchor_seconds(cls, departure_seconds: Optional[int] = None) -> int:
         if departure_seconds is not None:
             base = int(departure_seconds)
         else:
@@ -466,43 +276,171 @@ class Config:
         return f"{sec // 3600:02d}:{(sec % 3600) // 60:02d}"
 
     @classmethod
-    def _fixed_departure_seconds(cls, departure_seconds: int | None = None) -> int:
-        """Exact departure instant for fixed / user-entered searches."""
-        if departure_seconds is not None:
-            return int(departure_seconds)
-        return cls.departure_seconds()
-
-    @classmethod
-    def window_bounds(cls, departure_seconds: int | None = None) -> tuple:
+    def window_bounds(cls, departure_seconds: Optional[int] = None) -> tuple:
         """
-        Return (win_start, win_end) in seconds since midnight.
-
-        Journeys are kept only when their first-leg departure time falls in
-        this inclusive range. End/arrival time is not used for filtering.
+        (win_start, win_end) in seconds since midnight. A journey is kept when
+        its effective origin departure falls in this inclusive range.
         """
-        if cls.TEST_FIXED_WINDOW_ENABLED:
-            return (
-                cls._hms_to_seconds(cls.TEST_WINDOW_START),
-                cls._hms_to_seconds(cls.TEST_WINDOW_END),
-            )
         if cls.LEAVE_NOW and departure_seconds is None:
             anchor = cls.anchor_seconds()
             return anchor - cls.TIME_WINDOW_BEFORE_SEC, anchor + cls.TIME_WINDOW_AFTER_SEC
-        dep = cls._fixed_departure_seconds(departure_seconds)
+        dep = int(departure_seconds) if departure_seconds is not None else cls.departure_seconds()
         return dep, dep + cls.FIXED_DEPARTURE_WINDOW_SEC
 
     @classmethod
-    def anchor_time_label(cls, departure_seconds: int | None = None) -> str:
-        """Human-readable window start / departure anchor."""
+    def anchor_time_label(cls, departure_seconds: Optional[int] = None) -> str:
         if cls.LEAVE_NOW and departure_seconds is None:
             return cls._seconds_to_hm(cls.anchor_seconds())
-        return cls._seconds_to_hm(cls._fixed_departure_seconds(departure_seconds))
+        dep = int(departure_seconds) if departure_seconds is not None else cls.departure_seconds()
+        return cls._seconds_to_hm(dep)
 
     @classmethod
-    def window_label(cls, departure_seconds: int | None = None) -> str:
-        """Human-readable departure search window, e.g. '11:00 - 14:00'."""
+    def window_label(cls, departure_seconds: Optional[int] = None) -> str:
         start, end = cls.window_bounds(departure_seconds)
         return f"{cls._seconds_to_hm(start)} - {cls._seconds_to_hm(end)}"
 
 
 CONFIG = Config()
+
+
+# --------------------------------------------------------------------------- #
+# Per-request search policy
+# --------------------------------------------------------------------------- #
+def _pick(payload: Mapping[str, Any], key: str, default, cast, minimum=None):
+    """Read one override from a request payload, falling back to the default."""
+    if not payload or key not in payload or payload[key] is None:
+        return default
+    try:
+        value = cast(payload[key])
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and value < minimum:
+        return minimum
+    return value
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    """
+    Search policy for one query.
+
+    Every field here is something a product decision could reasonably change,
+    and every one of them is owned by AZ3. The defaults exist so the standalone
+    Raptor frontend and ad-hoc curl calls still work; AZ3 overrides them per
+    request from globalConfig.json (Database Control page).
+    """
+
+    # --- transfers ---------------------------------------------------------- #
+    # None = decide dynamically. The round loop stops when a round improves
+    # nothing, and the k+1 rule below stops it one level past the shallowest
+    # journey found. A number here is an explicit ceiling for that query.
+    max_transfers: Optional[int] = None
+    # How many rounds to keep scanning after the shallowest journey is found.
+    # 1 implements "if I found a direct trip, still check one-transfer trips —
+    # one of them may involve far less walking".
+    extra_transfer_rounds: int = 1
+    # Minimum gap between alighting and boarding the next vehicle, on top of
+    # each stop's own rider transit time.
+    transfer_buffer_sec: int = 120
+
+    # --- access / egress ---------------------------------------------------- #
+    # Where the adaptive seed expansion starts. It doubles from here until the
+    # search finds journeys or reaches access_max_m.
+    access_start_radius_m: float = 1200.0
+    # Hard outer limit on how far a rider will be sent to reach transit.
+    # AZ3: hubNodeDistance (miles).
+    access_max_m: float = 15 * MILES_TO_M
+    # Past this distance an access leg is priced as a DRIVE and flagged for
+    # AZ3 to convert into a rideshare. AZ3: rideOnDemandTriggerDistanceThreshold.
+    ride_threshold_m: float = 15 * MILES_TO_M
+    # An access/egress walk this long is offered as an on-demand ride instead.
+    # AZ3: rideShareConversionWalkMinutes (minutes).
+    ondemand_walk_threshold_sec: int = 900
+
+    # --- walking ------------------------------------------------------------ #
+    # Reject a journey containing a single walking leg longer than this. This is
+    # the *inter-leg* transfer walk, not the access/egress walk, which has no
+    # cap because it can always become a rideshare.
+    max_walk_leg_sec: int = 900
+
+    # --- carpool ------------------------------------------------------------ #
+    # A carpool driver waits this long for a late passenger; the whole
+    # downstream schedule then shifts by the wait.
+    carpool_max_wait_sec: int = 600
+
+    @classmethod
+    def defaults(cls) -> "RuntimeSettings":
+        """Env-configured defaults, used when a caller sends no settings."""
+        return cls(
+            max_transfers=(_get_int("RAPTOR_MAX_TRANSFERS", 0) or None),
+            extra_transfer_rounds=_get_int("RAPTOR_EXTRA_TRANSFER_ROUNDS", 1),
+            transfer_buffer_sec=_get_int("RAPTOR_TRANSFER_BUFFER_SEC", 120),
+            access_start_radius_m=_get_float("RAPTOR_ACCESS_START_RADIUS_M", 1200.0),
+            access_max_m=_get_float("RAPTOR_ACCESS_MAX_M", 15 * MILES_TO_M),
+            ride_threshold_m=_get_float("RAPTOR_RIDE_THRESHOLD_M", 15 * MILES_TO_M),
+            ondemand_walk_threshold_sec=_get_int("RAPTOR_ONDEMAND_WALK_THRESHOLD_SEC", 900),
+            max_walk_leg_sec=_get_int("RAPTOR_MAX_WALK_LEG_SEC", 900),
+            carpool_max_wait_sec=_get_int("CARPOOL_MAX_WAIT_SEC", 600),
+        )
+
+    @classmethod
+    def from_request(cls, payload: Optional[Mapping[str, Any]]) -> "RuntimeSettings":
+        """
+        Build settings for one query from an optional request ``settings`` object.
+
+        Unknown keys are ignored, bad values fall back to the default rather
+        than failing the search — a malformed setting should never cost a rider
+        their trip plan.
+        """
+        base = cls.defaults()
+        if not payload:
+            return base
+
+        max_transfers = base.max_transfers
+        if "max_transfers" in payload and payload["max_transfers"] is not None:
+            try:
+                raw = int(payload["max_transfers"])
+                max_transfers = raw if raw >= 0 else None
+            except (TypeError, ValueError):
+                pass
+
+        return cls(
+            max_transfers=max_transfers,
+            extra_transfer_rounds=_pick(payload, "extra_transfer_rounds",
+                                        base.extra_transfer_rounds, int, 0),
+            transfer_buffer_sec=_pick(payload, "transfer_buffer_sec",
+                                      base.transfer_buffer_sec, int, 0),
+            access_start_radius_m=_pick(payload, "access_start_radius_m",
+                                        base.access_start_radius_m, float, 1.0),
+            access_max_m=_pick(payload, "access_max_m", base.access_max_m, float, 1.0),
+            ride_threshold_m=_pick(payload, "ride_threshold_m",
+                                   base.ride_threshold_m, float, 0.0),
+            ondemand_walk_threshold_sec=_pick(payload, "ondemand_walk_threshold_sec",
+                                              base.ondemand_walk_threshold_sec, int, 0),
+            max_walk_leg_sec=_pick(payload, "max_walk_leg_sec",
+                                   base.max_walk_leg_sec, int, 0),
+            carpool_max_wait_sec=_pick(payload, "carpool_max_wait_sec",
+                                       base.carpool_max_wait_sec, int, 0),
+        )
+
+    def round_ceiling(self) -> int:
+        """Hard upper bound on RAPTOR rounds for this query (safety valve)."""
+        if self.max_transfers is not None:
+            return max(1, min(CONFIG.MAX_ROUNDS_CEILING, self.max_transfers + 1))
+        return max(1, CONFIG.MAX_ROUNDS_CEILING)
+
+    def as_dict(self) -> dict:
+        return {
+            "max_transfers": self.max_transfers,
+            "extra_transfer_rounds": self.extra_transfer_rounds,
+            "transfer_buffer_sec": self.transfer_buffer_sec,
+            "access_start_radius_m": self.access_start_radius_m,
+            "access_max_m": self.access_max_m,
+            "ride_threshold_m": self.ride_threshold_m,
+            "ondemand_walk_threshold_sec": self.ondemand_walk_threshold_sec,
+            "max_walk_leg_sec": self.max_walk_leg_sec,
+            "carpool_max_wait_sec": self.carpool_max_wait_sec,
+        }
+
+
+DEFAULT_SETTINGS = RuntimeSettings.defaults()
