@@ -37,6 +37,15 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 from config import CONFIG
+
+# Seat capacity is AZ3's business, not the router's. AZ3 never sends a seat
+# count when it registers a flex route, and it never calls the seats endpoint
+# either — it tracks bookings in its own database. RAPTOR only needs a non-zero
+# number so a ride it was told about stays routable; the seat plumbing below
+# exists for the standalone Raptor frontend, which does manage its own rides.
+# This replaced a CARPOOL_DEFAULT_SEATS env var: a deployment-level knob for a
+# value the deployment has no opinion about was just another thing to get wrong.
+DEFAULT_SEATS = 4
 from osrm_client import driving_client, haversine_km, OSRMUnavailableError
 from raptor_engine import RaptorRouter, build_spatial_grid
 
@@ -372,7 +381,7 @@ class CarpoolService:
         if origin_stop_id not in stops_cache or destination_stop_id not in stops_cache:
             raise ValueError("Unknown origin or destination stop id")
 
-        seats = seats or CONFIG.CARPOOL_DEFAULT_SEATS
+        seats = seats or DEFAULT_SEATS
         buf = buffer_m if buffer_m is not None else CONFIG.CARPOOL_CORRIDOR_BUFFER_M
         # 0 = unlimited (all on-route stops).  Avoid `x or default` — 0 is valid.
         if max_corridor_stops is not None:
@@ -541,7 +550,7 @@ class CarpoolService:
             if sid not in stops_cache:
                 raise ValueError(f"Unknown stop id: {sid}")
 
-        seats = seats if seats is not None else CONFIG.CARPOOL_DEFAULT_SEATS
+        seats = seats if seats is not None else DEFAULT_SEATS
         coords = list(shape_coords or [])
 
         async with self._lock:
