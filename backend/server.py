@@ -10,6 +10,7 @@ The hot path supports four request shapes:
 
 import asyncio
 import os
+import sys
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -1165,6 +1166,66 @@ async def _run_query_raw(
     return result
 
 
+# --------------------------------------------------------------------------- #
+# Process restart
+# --------------------------------------------------------------------------- #
+# Set by the endpoint below and read after uvicorn's event loop returns, in the
+# __main__ block. A restart cannot happen inside the request that asks for it:
+# the port has to be released first, or the replacement process would fail to
+# bind it.
+_restart_requested = False
+# The uvicorn Server instance, so a request handler can ask it to shut down.
+# Only set when the server was started from this file's __main__ block.
+_uvicorn_server = None
+
+
+async def _shutdown_for_restart() -> None:
+    """
+    Let the HTTP response flush, then ask uvicorn to stop.
+
+    `should_exit` is a graceful stop: uvicorn finishes the requests already in
+    flight before returning from `Server.run()`, so a search running at the
+    moment the button is pressed still gets its answer.
+    """
+    await asyncio.sleep(0.5)
+    if _uvicorn_server is not None:
+        _uvicorn_server.should_exit = True
+
+
+@app.post("/api/restart")
+async def restart_server():
+    """
+    Restart this process from scratch: new Python interpreter, code re-imported,
+    schedule reloaded from Postgres.
+
+    Distinct from /api/reload, which refreshes the in-memory timetable inside
+    the running process. Use this one after a code change; use /api/reload for
+    a new service date.
+
+    Under RAPTOR_RELOAD=true uvicorn owns the process through its own reloader,
+    so there is nothing here to hand a restart to — the reloader already
+    restarts on file changes.
+    """
+    global _restart_requested
+
+    if _uvicorn_server is None:
+        return JSONResponse(
+            {
+                "error": "Restart unavailable: server was not started by server.py "
+                         "(auto-reload mode or an external process manager owns it).",
+            },
+            status_code=503,
+        )
+
+    _restart_requested = True
+    asyncio.create_task(_shutdown_for_restart())
+    return {
+        "restarting": True,
+        "message": "RAPTOR server restarting. It will be unavailable until the "
+                   "schedule finishes loading.",
+    }
+
+
 @app.post("/api/query-raw")
 async def query_raw_post(body: RouteByCoordsBody):
     """
@@ -1693,11 +1754,30 @@ else:
 
 
 if __name__ == "__main__":
-    import os
     reload = os.environ.get("RAPTOR_RELOAD", "false").strip().lower() in ("1", "true", "yes")
-    uvicorn.run(
-        "server:socket_app",
-        host=CONFIG.HOST,
-        port=CONFIG.PORT,
-        reload=reload,
-    )
+
+    if reload:
+        # uvicorn's reloader supervises the process itself, so it needs the
+        # import string rather than the app object. /api/restart is disabled in
+        # this mode because the reloader, not this block, owns the lifecycle.
+        uvicorn.run(
+            "server:socket_app",
+            host=CONFIG.HOST,
+            port=CONFIG.PORT,
+            reload=True,
+        )
+    else:
+        # Passing the app object (not "server:socket_app") keeps everything in
+        # one module instance, so the globals the /api/restart handler sets are
+        # the same ones read here.
+        _uvicorn_server = uvicorn.Server(
+            uvicorn.Config(socket_app, host=CONFIG.HOST, port=CONFIG.PORT)
+        )
+        _uvicorn_server.run()
+
+        # Only reached once uvicorn has shut down and released the port, which
+        # is why the replacement can bind it. execv replaces this process in
+        # place: same console, same working directory, no orphan.
+        if _restart_requested:
+            print("[restart] relaunching RAPTOR server…", flush=True)
+            os.execv(sys.executable, [sys.executable, *sys.argv])

@@ -21,6 +21,7 @@ Falls back to straight-line haversine if OSRM is unreachable.
 from __future__ import annotations
 
 import asyncio
+import heapq
 from typing import Dict, List, Optional, Tuple
 
 from config import CONFIG, DEFAULT_SETTINGS, RuntimeSettings
@@ -549,6 +550,65 @@ def rank_journeys(journeys: List[dict]) -> List[dict]:
 filter_prefer_fewer_transfers = rank_journeys
 
 
+def _journey_pattern_key(journey: dict) -> tuple:
+    """
+    What makes two journeys "the same trip, a few minutes apart".
+
+    The transit legs in order, each identified by its route and the stops it is
+    ridden between — deliberately NOT the trip id, which differs for every
+    scheduled run and would make each departure look unique. Route id carries
+    the GTFS pattern suffix, so route 9 and route 9R, or two branches of one
+    line, stay separate keys the way a rider would separate them.
+
+    Walk-only journeys collapse to the empty tuple, which is correct: there is
+    only ever one way to walk the whole distance.
+    """
+    return tuple(
+        (leg.get("route_id"), leg.get("from_stop_id"), leg.get("to_stop_id"))
+        for leg in journey.get("legs") or []
+        if leg.get("type") == "transit"
+    )
+
+
+def limit_departures_per_pattern(journeys: List[dict], limit: int = 2) -> List[dict]:
+    """
+    Keep only the first ``limit`` departures of each distinct travel pattern.
+
+    RAPTOR searches a departure window, so one bus line running every fifteen
+    minutes comes back once per run. Those are not alternatives — they are the
+    same ride, and the dominance filter in :func:`rank_journeys` keeps them all
+    on purpose, because a later departure is genuinely a benefit to someone.
+    The rider still only acts on the next one or two; past that it is a
+    timetable. A different route keeps its own quota, so capping here never
+    costs the rider a real alternative, only repeats of one they already have.
+
+    Ordering of the survivors is preserved, so the caller's sort (fewest
+    transfers, then earliest arrival) still holds.
+
+    Runs in one pass over the journeys plus a sort of each small group, and
+    goes BEFORE the OSRM endpoint-walk measurement in
+    :func:`postprocess_address_destination_journeys` — so it removes work from
+    the request rather than adding any.
+    """
+    if limit <= 0 or len(journeys) <= limit:
+        return journeys
+
+    groups: Dict[tuple, List[Tuple[int, int]]] = {}
+    for index, journey in enumerate(journeys):
+        legs = journey.get("legs") or []
+        departure = int(legs[0].get("departure_time", 0)) if legs else 0
+        groups.setdefault(_journey_pattern_key(journey), []).append((departure, index))
+
+    keep: set = set()
+    for entries in groups.values():
+        if len(entries) <= limit:
+            keep.update(index for _, index in entries)
+        else:
+            keep.update(index for _, index in heapq.nsmallest(limit, entries))
+
+    return [journey for index, journey in enumerate(journeys) if index in keep]
+
+
 def annotate_journey_walk_seconds(
     journeys: List[dict],
     source_seeds: Dict[str, int],
@@ -790,6 +850,18 @@ async def postprocess_address_destination_journeys(
     journeys = rank_journeys(journeys)
     if len(journeys) != before:
         print(f"[rank] journeys {before} -> {len(journeys)} after dominance filter")
+
+    # Ahead of the OSRM walk measurement below, so the repeats never cost a
+    # road-network call.
+    before = len(journeys)
+    journeys = limit_departures_per_pattern(
+        journeys, settings.max_departures_per_pattern
+    )
+    if len(journeys) != before:
+        print(
+            f"[pattern-cap] journeys {before} -> {len(journeys)} "
+            f"keeping {settings.max_departures_per_pattern} departures per pattern"
+        )
 
     await compute_accurate_endpoint_walks(
         journeys, src_ep, dst_ep, stops, source_seeds, target_seeds,

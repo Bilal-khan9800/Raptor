@@ -363,6 +363,14 @@ class RuntimeSettings:
     # cap because it can always become a rideshare.
     max_walk_leg_sec: int = 900
 
+    # --- result shaping ------------------------------------------------------ #
+    # How many departures to keep per distinct travel pattern. RAPTOR searches a
+    # window, so the same route between the same two stops legitimately comes
+    # back once per scheduled run — six results that are one bus line six times
+    # over. A rider only acts on the next couple of departures; the rest are
+    # timetable, not options. 0 disables the cap.
+    max_departures_per_pattern: int = 2
+
     # --- carpool ------------------------------------------------------------ #
     # A carpool driver waits this long for a late passenger; the whole
     # downstream schedule then shifts by the wait.
@@ -380,6 +388,7 @@ class RuntimeSettings:
             ride_threshold_m=_get_float("RAPTOR_RIDE_THRESHOLD_M", 15 * MILES_TO_M),
             ondemand_walk_threshold_sec=_get_int("RAPTOR_ONDEMAND_WALK_THRESHOLD_SEC", 900),
             max_walk_leg_sec=_get_int("RAPTOR_MAX_WALK_LEG_SEC", 900),
+            max_departures_per_pattern=_get_int("RAPTOR_MAX_DEPARTURES_PER_PATTERN", 2),
             carpool_max_wait_sec=_get_int("CARPOOL_MAX_WAIT_SEC", 600),
         )
 
@@ -419,6 +428,8 @@ class RuntimeSettings:
                                               base.ondemand_walk_threshold_sec, int, 0),
             max_walk_leg_sec=_pick(payload, "max_walk_leg_sec",
                                    base.max_walk_leg_sec, int, 0),
+            max_departures_per_pattern=_pick(payload, "max_departures_per_pattern",
+                                             base.max_departures_per_pattern, int, 0),
             carpool_max_wait_sec=_pick(payload, "carpool_max_wait_sec",
                                        base.carpool_max_wait_sec, int, 0),
         )
@@ -439,6 +450,7 @@ class RuntimeSettings:
             "ride_threshold_m": self.ride_threshold_m,
             "ondemand_walk_threshold_sec": self.ondemand_walk_threshold_sec,
             "max_walk_leg_sec": self.max_walk_leg_sec,
+            "max_departures_per_pattern": self.max_departures_per_pattern,
             "carpool_max_wait_sec": self.carpool_max_wait_sec,
         }
 
