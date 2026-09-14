@@ -68,6 +68,41 @@ class AgencyAccount(Base):
     gtfs_calendars: Mapped[list["GtfsCalendar"]] = relationship(back_populates="agency_account")
 
 
+class Account(Base):
+    """
+    AZ3's internal account row. Only needed because `zones` is scoped by
+    `account_id` rather than by the 511 operator code, so resolving a stop's
+    fare zone means going through here.
+    """
+
+    __tablename__ = "accounts"
+
+    account_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    agency_account_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Zone(Base):
+    """
+    A fare zone.
+
+    Since AZ3 migration 20260914120000 the primary key is a surrogate `id` and
+    the feed's own `zone_id` is unique only within an account — two agencies may
+    both use zone "1". Read `zone_id` for the GTFS value; join on `id`.
+    """
+
+    __tablename__ = "zones"
+    __table_args__ = (
+        UniqueConstraint("zone_id", "account_id", name="unique_zones_zoneId_accountId"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    zone_id: Mapped[str] = mapped_column(Text, nullable=False)
+    zone_name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("accounts.account_id", ondelete="CASCADE"), nullable=False
+    )
+
+
 class AgencyNode(Base):
     """
     Transit stop / station node.
@@ -96,11 +131,28 @@ class AgencyNode(Base):
     agency_parent_node_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("agency_nodes.id", ondelete="CASCADE"), nullable=True
     )
-    zone_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The surrogate zones.id, NOT the GTFS zone_id.
+    #
+    # AZ3 migration 20260914120000 made `zones` agency-scoped: its primary key
+    # is now a surrogate `id` and the feed's own `zone_id` is unique only per
+    # account, so it can no longer carry a foreign key. The stop's GTFS zone_id
+    # is reached through `zone` (see `zone_gtfs_id`), which is what the sync hash
+    # compares — that value must stay the feed's string, or every stop with a
+    # zone reports as modified against the AZ3 backend's hash of the same row.
+    zone_ref: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("zones.id", ondelete="RESTRICT"), nullable=True
+    )
     system_parent_node_id: Mapped[str | None] = mapped_column(
         Text, ForeignKey("system_nodes.system_node_id", ondelete="SET NULL"), nullable=True
     )
     is_out_of_service: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    zone: Mapped["Zone | None"] = relationship(foreign_keys=[zone_ref], lazy="joined")
+
+    @property
+    def zone_gtfs_id(self) -> str | None:
+        """The feed's own zone_id, or None. What hashing and export need."""
+        return self.zone.zone_id if self.zone else None
 
     agency_account: Mapped["AgencyAccount"] = relationship(back_populates="agency_nodes")
     parent_node: Mapped["AgencyNode | None"] = relationship(

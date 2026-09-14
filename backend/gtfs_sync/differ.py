@@ -101,7 +101,9 @@ def load_db_agency_bundle(session: Session, agency_account_id: str) -> AgencyBun
                 longitude=n.longitude,
                 agency_node_type=n.agency_node_type,
                 parent_gtfs_stop_id=parent_gtfs.get(n.id),
-                zone_id=n.zone_id,
+                # The stop stores zones.id; the DTO and the hash want the feed's
+                # own zone_id, which only the relationship has.
+                zone_id=n.zone_gtfs_id,
                 db_id=n.id,
                 sync_op=SyncOp.IGNORE,
             )
