@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from db.models import (
+    Account,
     AgencyAccount,
     AgencyNode,
     CalendarService,
@@ -25,6 +26,7 @@ from db.models import (
     ShapePoint,
     Trip,
     TripNode,
+    Zone,
 )
 from gtfs_sync.domain import AgencyBundle, AgencyNodeDTO, SyncOp
 
@@ -69,6 +71,23 @@ def _resolve_parent_id(
     return gtfs_to_db_id.get(node.parent_gtfs_stop_id)
 
 
+def _zone_refs_for_agency(session: Session, agency_account_id: str) -> dict[str, int]:
+    """
+    The agency's fare zones, keyed by the feed's own zone_id.
+
+    `zones` is scoped by `account_id` (AZ3 migration 20260914120000), so the same
+    zone_id can belong to two agencies and a stop must link to the surrogate
+    `zones.id`. Resolving per agency is what keeps one agency's stop from
+    pointing at another agency's zone of the same name.
+    """
+    rows = session.execute(
+        select(Zone.zone_id, Zone.id)
+        .join(Account, Account.account_id == Zone.account_id)
+        .where(Account.agency_account_id == agency_account_id)
+    ).all()
+    return {zone_id: surrogate_id for zone_id, surrogate_id in rows}
+
+
 def _upsert_agency_nodes(session: Session, bundle: AgencyBundle) -> dict[str, int]:
     gtfs_to_db_id: dict[str, int] = {}
 
@@ -84,6 +103,29 @@ def _upsert_agency_nodes(session: Session, bundle: AgencyBundle) -> dict[str, in
         session.flush()
         gtfs_to_db_id = {k: v for k, v in gtfs_to_db_id.items() if v not in to_delete}
 
+    zone_refs = _zone_refs_for_agency(session, bundle.agency_account_id)
+
+    def _resolve_zone_ref(node: AgencyNodeDTO) -> int | None:
+        """
+        The stop's zone as a `zones.id`.
+
+        A zone id the agency does not have is raised rather than written as NULL.
+        Before the zone tables were scoped, `agency_nodes.zone_id` had a foreign
+        key straight onto `zones.zone_id`, so this case failed loudly at the
+        database; silently dropping the zone instead would turn a data problem
+        into a fare that quietly stops applying.
+        """
+        if not node.zone_id:
+            return None
+        zone_ref = zone_refs.get(node.zone_id)
+        if zone_ref is None:
+            raise ValueError(
+                f"stop {node.agency_node_id} references fare zone {node.zone_id!r}, "
+                f"which agency {bundle.agency_account_id} does not have. "
+                "Import the zone first (the AZ3 GTFS sync creates zones from stops)."
+            )
+        return zone_ref
+
     def _upsert_batch(nodes: Iterable[AgencyNodeDTO]) -> None:
         for node in nodes:
             if node.sync_op not in (SyncOp.ADD, SyncOp.UPDATE):
@@ -98,7 +140,7 @@ def _upsert_agency_nodes(session: Session, bundle: AgencyBundle) -> dict[str, in
                 "longitude": node.longitude,
                 "agency_node_type": node.agency_node_type,
                 "agency_parent_node_id": parent_id,
-                "zone_id": node.zone_id,
+                "zone_ref": _resolve_zone_ref(node),
             }
             if node.db_id:
                 session.execute(
