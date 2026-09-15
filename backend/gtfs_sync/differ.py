@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from db import hash_utils
 from db.models import (
+    Account,
     AgencyAccount,
     AgencyNode,
     CalendarService,
@@ -50,6 +51,16 @@ def load_db_agency_bundle(session: Session, agency_account_id: str) -> AgencyBun
     if not account:
         return None
 
+    # `routes`, `shapes` and `calendar_services` are scoped by `account_id`
+    # (-> accounts), not by the 511 operator code. Their models used to declare
+    # an `agency_account_id` column the database does not have, so every one of
+    # the three selects below failed with UndefinedColumn.
+    account_id = session.execute(
+        select(Account.account_id).where(Account.agency_account_id == agency_account_id)
+    ).scalar_one_or_none()
+    if account_id is None:
+        return None
+
     nodes = session.scalars(
         select(AgencyNode).where(AgencyNode.agency_account_id == agency_account_id)
     ).all()
@@ -61,19 +72,19 @@ def load_db_agency_bundle(session: Session, agency_account_id: str) -> AgencyBun
 
     routes = session.scalars(
         select(Route)
-        .where(Route.agency_account_id == agency_account_id)
+        .where(Route.account_id == account_id)
         .options(selectinload(Route.trips).selectinload(Trip.trip_nodes))
     ).all()
 
     shapes = session.scalars(
         select(Shape)
-        .where(Shape.agency_account_id == agency_account_id)
+        .where(Shape.account_id == account_id)
         .options(selectinload(Shape.shape_points))
     ).all()
 
     cal_services = session.scalars(
         select(CalendarService)
-        .where(CalendarService.agency_account_id == agency_account_id)
+        .where(CalendarService.account_id == account_id)
     ).all()
 
     gtfs_cals = session.scalars(

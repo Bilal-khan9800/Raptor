@@ -62,10 +62,13 @@ class AgencyAccount(Base):
     is_out_of_service: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     agency_nodes: Mapped[list["AgencyNode"]] = relationship(back_populates="agency_account")
-    routes: Mapped[list["Route"]] = relationship(back_populates="agency_account")
-    shapes: Mapped[list["Shape"]] = relationship(back_populates="agency_account")
-    calendar_services: Mapped[list["CalendarService"]] = relationship(back_populates="agency_account")
     gtfs_calendars: Mapped[list["GtfsCalendar"]] = relationship(back_populates="agency_account")
+
+    # `routes`, `shapes` and `calendar_services` are deliberately absent. Those
+    # three tables are keyed by `account_id` (-> accounts), not by the 511
+    # operator code, so they cannot be collections of an AgencyAccount — the
+    # models used to declare an `agency_account_id` column that does not exist,
+    # which made every ORM query against them fail with UndefinedColumn.
 
 
 class Account(Base):
@@ -167,14 +170,17 @@ class AgencyNode(Base):
 class Route(Base):
     __tablename__ = "routes"
     __table_args__ = (
-        UniqueConstraint("route_id", "agency_account_id", name="uq_routes_gtfs_id"),
-        Index("idx_routes_account", "agency_account_id"),
+        UniqueConstraint("route_id", "account_id", name="unique_routes_routeId_accountId"),
+        Index("idx_routes_account", "account_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     route_id: Mapped[str] = mapped_column(Text, nullable=False)
-    agency_account_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("agency_accounts.agency_account_id", ondelete="CASCADE"), nullable=False
+    # Scoped by `account_id` (-> accounts), not by the 511 operator code. Note a
+    # FLEXIBLE_CAR_ROUTE belongs to a PATRON's account, which has no agency at
+    # all — another reason this cannot key on agency_account_id.
+    account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("accounts.account_id", ondelete="CASCADE"), nullable=False
     )
     route_short_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     route_long_name: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -183,7 +189,6 @@ class Route(Base):
     route_type: Mapped[str] = mapped_column(Text, nullable=False, default="BUS(LONG)")
     is_out_of_service: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
-    agency_account: Mapped["AgencyAccount"] = relationship(back_populates="routes")
     trips: Mapped[list["Trip"]] = relationship(back_populates="route", cascade="all, delete-orphan")
 
 
@@ -192,17 +197,23 @@ class CalendarService(Base):
 
     __tablename__ = "calendar_services"
     __table_args__ = (
-        UniqueConstraint("calendar_service_id", "agency_account_id", name="uq_calendar_services_gtfs_id"),
+        UniqueConstraint(
+            "calendar_service_id", "account_id",
+            name="unique_calendarServices_calendarServiceId_accountId"
+        ),
     )
 
     service_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    calendar_service_id: Mapped[str] = mapped_column(Text, nullable=False)
-    agency_account_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("agency_accounts.agency_account_id", ondelete="CASCADE"), nullable=False
+    calendar_service_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Scoped by `account_id` (-> accounts), not by the 511 operator code. The
+    # feed's own id is unique per account, so two agencies may each have a
+    # calendar called "WEEKEND" — which is why anything deleting one must key on
+    # the surrogate `service_id`.
+    account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("accounts.account_id", ondelete="CASCADE"), nullable=False
     )
     service_description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    agency_account: Mapped["AgencyAccount"] = relationship(back_populates="calendar_services")
     trips: Mapped[list["Trip"]] = relationship(back_populates="calendar_service")
 
 
@@ -253,16 +264,16 @@ class GtfsCalendarDate(Base):
 class Shape(Base):
     __tablename__ = "shapes"
     __table_args__ = (
-        UniqueConstraint("shape_id", "agency_account_id", name="uq_shapes_gtfs_id"),
+        UniqueConstraint("shape_id", "account_id", name="unique_shapes_shapeId_accountId"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     shape_id: Mapped[str] = mapped_column(Text, nullable=False)
-    agency_account_id: Mapped[str] = mapped_column(
-        Text, ForeignKey("agency_accounts.agency_account_id", ondelete="CASCADE"), nullable=False
+    # Scoped by `account_id` (-> accounts), not by the 511 operator code.
+    account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("accounts.account_id", ondelete="CASCADE"), nullable=False
     )
 
-    agency_account: Mapped["AgencyAccount"] = relationship(back_populates="shapes")
     shape_points: Mapped[list["ShapePoint"]] = relationship(
         back_populates="shape", cascade="all, delete-orphan", order_by="ShapePoint.sequence"
     )
