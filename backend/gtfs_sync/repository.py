@@ -71,6 +71,30 @@ def _resolve_parent_id(
     return gtfs_to_db_id.get(node.parent_gtfs_stop_id)
 
 
+def _account_id_for_agency(session: Session, agency_account_id: str) -> int:
+    """
+    The agency's `accounts.account_id`.
+
+    `routes`, `shapes` and `calendar_services` are scoped by this, not by the
+    511 operator code — a route can even belong to a PATRON's account, which has
+    no agency at all. Their models used to declare an `agency_account_id` column
+    that does not exist in the database, so every ORM query against them failed
+    with UndefinedColumn; this is what replaces that.
+
+    Raises rather than returning None: without an account there is nothing to
+    scope by, and an unscoped write would land another agency's rows.
+    """
+    account_id = session.execute(
+        select(Account.account_id).where(Account.agency_account_id == agency_account_id)
+    ).scalar_one_or_none()
+    if account_id is None:
+        raise ValueError(
+            f"agency {agency_account_id} has no accounts row, so its routes, shapes and "
+            "calendars cannot be scoped. Import it through the AZ3 backend first."
+        )
+    return int(account_id)
+
+
 def _zone_refs_for_agency(session: Session, agency_account_id: str) -> dict[str, int]:
     """
     The agency's fare zones, keyed by the feed's own zone_id.
@@ -207,9 +231,10 @@ def _sync_gtfs_calendar(session: Session, bundle: AgencyBundle) -> None:
 
 
 def _upsert_calendar_services(session: Session, bundle: AgencyBundle) -> dict[str, int]:
+    account_id = _account_id_for_agency(session, bundle.agency_account_id)
     service_map: dict[str, int] = {}
     existing = session.scalars(
-        select(CalendarService).where(CalendarService.agency_account_id == bundle.agency_account_id)
+        select(CalendarService).where(CalendarService.account_id == account_id)
     ).all()
     for row in existing:
         service_map[row.calendar_service_id] = row.service_id
@@ -231,7 +256,7 @@ def _upsert_calendar_services(session: Session, bundle: AgencyBundle) -> dict[st
         else:
             row = CalendarService(
                 calendar_service_id=cs.calendar_service_id,
-                agency_account_id=bundle.agency_account_id,
+                account_id=account_id,
                 service_description=cs.service_description,
             )
             session.add(row)
@@ -242,9 +267,10 @@ def _upsert_calendar_services(session: Session, bundle: AgencyBundle) -> dict[st
 
 
 def _upsert_shapes(session: Session, bundle: AgencyBundle) -> dict[str, int]:
+    account_id = _account_id_for_agency(session, bundle.agency_account_id)
     shape_map: dict[str, int] = {}
     existing = session.scalars(
-        select(Shape).where(Shape.agency_account_id == bundle.agency_account_id)
+        select(Shape).where(Shape.account_id == account_id)
     ).all()
     for row in existing:
         shape_map[row.shape_id] = row.id
@@ -256,7 +282,7 @@ def _upsert_shapes(session: Session, bundle: AgencyBundle) -> dict[str, int]:
             shape_map.pop(shape.shape_id, None)
             continue
         if shape.sync_op == SyncOp.ADD:
-            row = Shape(shape_id=shape.shape_id, agency_account_id=bundle.agency_account_id)
+            row = Shape(shape_id=shape.shape_id, account_id=account_id)
             session.add(row)
             session.flush()
             shape.db_id = row.id
@@ -288,9 +314,10 @@ def _upsert_shapes(session: Session, bundle: AgencyBundle) -> dict[str, int]:
 
 
 def _upsert_routes(session: Session, bundle: AgencyBundle) -> dict[str, int]:
+    account_id = _account_id_for_agency(session, bundle.agency_account_id)
     route_map: dict[str, int] = {}
     existing = session.scalars(
-        select(Route).where(Route.agency_account_id == bundle.agency_account_id)
+        select(Route).where(Route.account_id == account_id)
     ).all()
     for row in existing:
         route_map[row.route_id] = row.id
@@ -305,7 +332,7 @@ def _upsert_routes(session: Session, bundle: AgencyBundle) -> dict[str, int]:
             continue
         values = {
             "route_id": route.route_id,
-            "agency_account_id": bundle.agency_account_id,
+            "account_id": account_id,
             "route_short_name": route.route_short_name,
             "route_long_name": route.route_long_name,
             "route_description": route.route_description,
