@@ -237,26 +237,51 @@ def _egress_stop_id(journey: dict, legs: List[dict]) -> Optional[str]:
 # --------------------------------------------------------------------------- #
 # Accurate walking legs (OSRM)
 # --------------------------------------------------------------------------- #
-def _snapped_far_from_request(res: dict, label: str, straight_dist_m: float) -> bool:
+def _measurement_is_about_this_pair(res: dict, label: str, straight_dist_m: float) -> bool:
     """
-    True when OSRM answered about somewhere other than the points we asked about.
+    False when OSRM answered about somewhere other than the points we asked about.
 
     OSRM always snaps a requested coordinate to its own network and never says it
-    could not. Where the network does not reach — the foot graph around Oakland
-    airport, for one — it silently snaps the pin to the nearest routable edge and
-    prices the route to THAT point. A measured 279 m "walk" came back for a pair
-    1295 m apart, because the destination had been moved 1121 m. A straight line
-    is a poor estimate, but it is an estimate of the right journey.
+    could not reach it. Where the network does not cover an address — the foot
+    graph around Oakland airport, for one — it silently moves the pin to the
+    nearest routable edge and prices the route to THAT point: a confident 279 m
+    "walk" between two places 1295 m apart, the destination having been snapped
+    1121 m away.
+
+    Two independent checks, because either can catch a case the other misses:
+
+      1. **The snap distance**, reported per waypoint by OSRM itself. Precise, but
+         only available when the server returns `waypoints`.
+      2. **A route shorter than the straight line between the same two points**,
+         which is geometrically impossible and needs nothing from the server. This
+         is the check to keep if only one survives.
+
+    A straight line is a poor estimate, but it is an estimate of the right journey,
+    which a precise measurement of a different journey is not.
     """
+    measured_m = float(res.get("distance_m") or 0.0)
     limit = max(1.0, float(CONFIG.OSRM_MAX_SNAP_M))
-    worst = max((float(d) for d in (res.get("snap_distances_m") or [])), default=0.0)
-    if worst <= limit:
+    worst_snap = max((float(d) for d in (res.get("snap_distances_m") or [])), default=0.0)
+
+    if worst_snap > limit:
+        print(
+            f"[address] OSRM {label} snapped a point {worst_snap:.0f}m (limit "
+            f"{limit:.0f}m) and returned {measured_m:.0f}m for a "
+            f"{straight_dist_m:.0f}m straight line; using the straight line."
+        )
         return False
-    print(
-        f"[address] OSRM {label} snapped a point {worst:.0f}m (limit {limit:.0f}m) "
-        f"and returned {float(res.get('distance_m') or 0):.0f}m for a "
-        f"{straight_dist_m:.0f}m straight line; using the straight line instead."
-    )
+
+    # 2% tolerance: the straight line is geodesic and OSRM's distance is summed
+    # over projected segments, so they disagree slightly on a route that really
+    # does run straight.
+    if measured_m > 0 and measured_m < straight_dist_m * 0.98:
+        print(
+            f"[address] OSRM {label} returned {measured_m:.0f}m, shorter than the "
+            f"{straight_dist_m:.0f}m straight line between the same points; "
+            f"using the straight line."
+        )
+        return False
+
     return True
 
 
@@ -280,7 +305,7 @@ async def compute_walking_leg(
                 allow_fallback=False,
             )
             shape = [[lat, lon] for lon, lat in res["geometry"]]
-            if len(shape) >= 2 and not _snapped_far_from_request(
+            if len(shape) >= 2 and _measurement_is_about_this_pair(
                 res, "walk", straight_dist_m
             ):
                 return {
@@ -326,7 +351,7 @@ async def compute_driving_leg(
             allow_fallback=False,
         )
         shape = [[lat, lon] for lon, lat in res["geometry"]]
-        if len(shape) >= 2 and not _snapped_far_from_request(
+        if len(shape) >= 2 and _measurement_is_about_this_pair(
             res, "drive", straight_dist_m
         ):
             return {

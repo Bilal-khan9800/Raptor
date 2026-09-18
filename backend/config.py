@@ -143,8 +143,12 @@ class Config:
     ADDRESS_OSRM_WALK_ENABLED: bool = _get_bool("RAPTOR_ADDRESS_OSRM_WALK_ENABLED", True)
 
     # ----- Physics -------------------------------------------------------- #
-    # Walking pace, ~4 km/h. A property of people, not a preference.
-    WALK_SPEED_MPS: float = _get_float("RAPTOR_WALK_SPEED_MPS", 1.1)
+    # Walking pace, ~4.8 km/h. A property of people, not a preference — and it
+    # has to be the SAME property on both sides of the wire: AZ3 estimates the
+    # same crow-flies walks at 1.34 (`util/shared/travel.constants.ts`,
+    # CROW_WALK_SPEED_MPS), so a different value here made the two engines
+    # disagree about the same walk. Raptor sat at 1.1 until 2026-09-18.
+    WALK_SPEED_MPS: float = _get_float("RAPTOR_WALK_SPEED_MPS", 1.34)
     # Upper bound on how fast ANY vehicle in the network moves, used by the A*
     # admissibility test. It must over-estimate to stay correct: if this were
     # ever slower than a real vehicle the heuristic would prune valid journeys.
