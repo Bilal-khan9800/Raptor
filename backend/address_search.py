@@ -237,6 +237,29 @@ def _egress_stop_id(journey: dict, legs: List[dict]) -> Optional[str]:
 # --------------------------------------------------------------------------- #
 # Accurate walking legs (OSRM)
 # --------------------------------------------------------------------------- #
+def _snapped_far_from_request(res: dict, label: str, straight_dist_m: float) -> bool:
+    """
+    True when OSRM answered about somewhere other than the points we asked about.
+
+    OSRM always snaps a requested coordinate to its own network and never says it
+    could not. Where the network does not reach — the foot graph around Oakland
+    airport, for one — it silently snaps the pin to the nearest routable edge and
+    prices the route to THAT point. A measured 279 m "walk" came back for a pair
+    1295 m apart, because the destination had been moved 1121 m. A straight line
+    is a poor estimate, but it is an estimate of the right journey.
+    """
+    limit = max(1.0, float(CONFIG.OSRM_MAX_SNAP_M))
+    worst = max((float(d) for d in (res.get("snap_distances_m") or [])), default=0.0)
+    if worst <= limit:
+        return False
+    print(
+        f"[address] OSRM {label} snapped a point {worst:.0f}m (limit {limit:.0f}m) "
+        f"and returned {float(res.get('distance_m') or 0):.0f}m for a "
+        f"{straight_dist_m:.0f}m straight line; using the straight line instead."
+    )
+    return True
+
+
 async def compute_walking_leg(
     from_lat: float, from_lon: float,
     to_lat: float, to_lon: float,
@@ -257,7 +280,9 @@ async def compute_walking_leg(
                 allow_fallback=False,
             )
             shape = [[lat, lon] for lon, lat in res["geometry"]]
-            if len(shape) >= 2:
+            if len(shape) >= 2 and not _snapped_far_from_request(
+                res, "walk", straight_dist_m
+            ):
                 return {
                     "duration_s": float(res["duration_s"]),
                     "distance_m": float(res["distance_m"]),
@@ -301,7 +326,9 @@ async def compute_driving_leg(
             allow_fallback=False,
         )
         shape = [[lat, lon] for lon, lat in res["geometry"]]
-        if len(shape) >= 2:
+        if len(shape) >= 2 and not _snapped_far_from_request(
+            res, "drive", straight_dist_m
+        ):
             return {
                 "duration_s": float(res["duration_s"]),
                 "distance_m": float(res["distance_m"]),

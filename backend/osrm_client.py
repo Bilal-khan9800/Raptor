@@ -139,6 +139,13 @@ class OSRMClient:
                 "duration_s": float(r0.get("duration", 0.0)),
                 "distance_m": float(r0.get("distance", 0.0)),
                 "geometry": geometry,
+                # How far OSRM had to move each requested point to reach its
+                # network. A route is only about the points it was asked for if
+                # these are small — see `_snapped_far_from_request`.
+                "snap_distances_m": [
+                    float(wp.get("distance") or 0.0)
+                    for wp in (data.get("waypoints") or [])
+                ],
                 "legs": [
                     {"duration_s": float(leg.get("duration", 0.0)),
                      "distance_m": float(leg.get("distance", 0.0))}

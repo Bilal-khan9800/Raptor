@@ -153,6 +153,11 @@ class Config:
     # Seed-time drive estimate (~30 mph) for ranking long-access candidates.
     # The leg actually shown to the rider is re-measured with OSRM driving.
     DRIVE_SPEED_MPS: float = _get_float("RAPTOR_DRIVE_SPEED_MPS", 13.4)
+    # How far OSRM may move a requested point onto its network before the answer
+    # stops being about the point we asked about. The foot network does not reach
+    # every address — around Oakland airport it snapped a destination 1121 m away
+    # and returned a confident 279 m "walk" between two places 1295 m apart.
+    OSRM_MAX_SNAP_M: float = _get_float("RAPTOR_OSRM_MAX_SNAP_M", 150.0)
 
     # ----- Carpool infrastructure ----------------------------------------- #
     CARPOOL_ENABLED: bool = _get_bool("CARPOOL_ENABLED", True)
