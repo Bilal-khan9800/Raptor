@@ -319,6 +319,37 @@ async def compute_driving_leg(
     }
 
 
+def _measured_access_seconds(res: dict, seed: int) -> int:
+    """
+    Access-leg duration to publish, given a measured leg and the straight-line
+    seed the search used.
+
+    The seed was a defensive floor on the theory that a road route can never be
+    shorter than a straight line, so flooring would be a no-op. In practice it is
+    not: a 279 m OSRM-measured walk from Oakland International Airport Station to
+    29 Airport Drive was published as 20.32 minutes because the seed for that stop
+    implied ~1.3 km. The rider then saw "About 20 min, 0.2 mi" — 0.23 m/s — and the
+    whole trip was costed 17 minutes longer than the walk it describes.
+
+    So: when OSRM answered, the measurement is the truth and is published as-is.
+    The seed floor survives only when the "measurement" is itself a straight line
+    (OSRM unreachable), where both numbers are estimates of the same kind. A seed
+    that exceeds an OSRM measurement is a data problem and is logged rather than
+    silently turned into a longer walk.
+    """
+    measured_s = max(0, int(round(res.get("duration_s") or 0)))
+    seed = max(0, int(seed or 0))
+    if res.get("source") == "haversine":
+        return max(seed, measured_s)
+    if seed > measured_s:
+        print(
+            f"[access] seed {seed}s exceeds measured {measured_s}s over "
+            f"{float(res.get('distance_m') or 0):.0f}m — using the measurement; "
+            f"the seed for this stop is not a straight line to this pin."
+        )
+    return measured_s
+
+
 # --------------------------------------------------------------------------- #
 # Destination egress simplification (drop useless final transfer legs)
 # --------------------------------------------------------------------------- #
@@ -686,12 +717,12 @@ async def compute_accurate_endpoint_walks(
     so callers (AZ3) don't have to re-derive distance from a crow-flies
     speed assumption either.
 
-    The displayed duration is floored at the straight-line seed RAPTOR
-    actually used to decide boardability (real road distance is never
-    shorter than straight-line, so this floor should be a no-op in practice —
-    it's just a defensive guard, mirroring `/api/route-by-coords`'s
-    `walk_dur = max(osrm, seed)`, so the shown walk never implies the rider
-    had *less* time to reach the stop than the search assumed).
+    When OSRM answers, its measurement is published as-is — see
+    `_measured_access_seconds`. The straight-line seed is NOT used as a floor
+    any more: the floor assumed a road route can never be shorter than a
+    straight line and so would be a no-op, and where that assumption failed it
+    silently published a 279 m walk as 20 minutes. The floor still applies when
+    OSRM is unreachable and the "measurement" is itself a straight line.
 
     Also covers NODE mode when node-fallback kicked in (the journey's actual
     board/alight stop differs from the picked stop): the rider still needs a
@@ -791,11 +822,8 @@ async def compute_accurate_endpoint_walks(
         entry_stop_id = _first_transit_board_stop_id(legs)
         res = src_results.get(entry_stop_id) if entry_stop_id else None
         if res is not None:
-            # Floor at the seed the search itself used — but only within the
-            # same travel mode, so a drive-priced seed is never inflated to a
-            # walking duration (and vice versa).
             seed = int(source_seeds.get(entry_stop_id, 0))
-            journey["source_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
+            journey["source_walk_seconds"] = _measured_access_seconds(res, seed)
             journey["source_walk_distance_m"] = float(res["distance_m"])
             journey["source_walk_source"] = res.get("source", "osrm")
             journey["source_access_mode"] = src_modes.get(entry_stop_id, "foot")
@@ -803,7 +831,7 @@ async def compute_accurate_endpoint_walks(
         res = dst_results.get(exit_stop_id) if exit_stop_id else None
         if res is not None:
             seed = int(target_seeds.get(exit_stop_id, 0))
-            journey["target_walk_seconds"] = max(0, seed, int(round(res["duration_s"])))
+            journey["target_walk_seconds"] = _measured_access_seconds(res, seed)
             journey["target_walk_distance_m"] = float(res["distance_m"])
             journey["target_walk_source"] = res.get("source", "osrm")
             journey["target_access_mode"] = dst_modes.get(exit_stop_id, "foot")
