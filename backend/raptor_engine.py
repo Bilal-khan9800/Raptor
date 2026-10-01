@@ -40,6 +40,19 @@ from config import CONFIG, DEFAULT_SETTINGS, RuntimeSettings
 
 INF = float("inf")
 
+
+def _lower_bounds(bounds: List[float], rides: int, value: float) -> None:
+    """Record a target arrival reached with `rides` vehicles.
+
+    bounds[k] = best arrival using at most k rides, so it is non-increasing in
+    k and a journey with `rides` rides bounds every round from `rides` on. Stop
+    at the first round already at or below `value`: every later one is too.
+    """
+    for k in range(rides, len(bounds)):
+        if value >= bounds[k]:
+            break
+        bounds[k] = value
+
 # Spatial-grid cell size for coordinate lookups. A property of how the ring
 # expansion works, not a tunable: fine cells let it terminate early.
 _GRID_CELL_M = 1000.0
@@ -863,8 +876,14 @@ class RaptorRouter:
         # exactly where a slower option that saves the rider a long walk lives —
         # and those are the ones worth surfacing. Slack keeps them reachable
         # while still cutting off the genuinely hopeless.
+        #
+        # The bound is kept PER ROUND: arrival_bounds[k] is the best arrival of
+        # any later journey using at most k rides. A single scalar let a later
+        # 3-transfer journey prune an earlier 1-transfer one that arrives a few
+        # minutes after it — Pareto-optimal on (arrival, transfers), yet cut —
+        # so the rider was shown the same lines one run later, with long waits.
         bound_slack = max(0, settings.ondemand_walk_threshold_sec)
-        arrival_bound = INF
+        arrival_bounds = [INF] * (max_rounds + 1)
 
         for dep in sorted(departures, reverse=True):
             state.reset()
@@ -872,7 +891,7 @@ class RaptorRouter:
                 state=state,
                 heuristic=heuristic,
                 dep_time=dep,
-                arrival_bound=arrival_bound,
+                arrival_bounds=list(arrival_bounds),
                 source_seed_items=source_seed_items,
                 source_zero_walk=source_zero_walk,
                 target_idx_to_walk=target_idx_to_walk,
@@ -887,8 +906,9 @@ class RaptorRouter:
                 exhaustive=exhaustive,
             )
             for j in found:
-                if j["arrival_time"] + bound_slack < arrival_bound:
-                    arrival_bound = j["arrival_time"] + bound_slack
+                rides = sum(1 for leg in j["legs"] if leg.get("type") == "transit")
+                _lower_bounds(arrival_bounds, min(rides, max_rounds),
+                              j["arrival_time"] + bound_slack)
                 legs = j["legs"]
                 if not legs:
                     continue
@@ -929,7 +949,7 @@ class RaptorRouter:
         return {"journeys": out}
 
     # ----- one earliest-arrival scan from one departure instant ----- #
-    def _run_departure(self, *, state, heuristic, dep_time, arrival_bound,
+    def _run_departure(self, *, state, heuristic, dep_time, arrival_bounds,
                        source_seed_items, source_zero_walk, target_idx_to_walk,
                        source_seeds, settings: RuntimeSettings, max_rounds,
                        win_start, win_end, min_transfers, max_transfers,
@@ -959,7 +979,11 @@ class RaptorRouter:
         # The old code recomputed this by looping every target seed after every
         # single improvement, inside the innermost route scan.
         # Seeded from the previous (later) departure — see _run_profile.
-        bt = arrival_bound
+        # bts[k] bounds journeys of at most k rides; `bt` is the bound for the
+        # round being scanned, since a label in round k can only end in a
+        # journey of k rides or more and bts is non-increasing in k.
+        bts = arrival_bounds
+        bt = bts[0]
         target_walk_of = target_idx_to_walk.get
 
         # ---- Seed round 0: origin -> each source-side stop ---- #
@@ -977,7 +1001,8 @@ class RaptorRouter:
                     touched_best.append(s_idx)
                     t_walk = target_walk_of(s_idx)
                     if t_walk is not None and arr + t_walk < bt:
-                        bt = arr + t_walk
+                        _lower_bounds(bts, 0, arr + t_walk)
+                        bt = bts[0]
                 # A walk>0 parent marks a virtual entry from the origin pin;
                 # the caller replaces it with a real walking / rideshare leg.
                 p0[s_idx] = (("__PIN__", None, None, "walk", dep_time, arr, 0)
@@ -1002,7 +1027,8 @@ class RaptorRouter:
                         touched_best.append(n_idx)
                         t_walk = target_walk_of(n_idx)
                         if t_walk is not None and new_arr + t_walk < bt:
-                            bt = new_arr + t_walk
+                            _lower_bounds(bts, 0, new_arr + t_walk)
+                            bt = bts[0]
                         budget = bt - base_arr
                     p0[n_idx] = (idx_to_sid[s_idx], None, None, "walk",
                                  base_arr, new_arr, 0)
@@ -1015,11 +1041,20 @@ class RaptorRouter:
         # a one-transfer trip that drops them at the door, so the level below
         # the first hit is always worth looking at — the levels below THAT
         # almost never are, and they are what made deep searches slow.
+        #
+        # "Stop" counts from the last round that got the rider to the
+        # destination SOONER, not from the first hit: a slow one-transfer trip
+        # must not end the search before the three-transfer trip that arrives
+        # twenty minutes earlier. (The old single arrival bound hid shallow hits
+        # and so extended the search by accident; per-round bounds expose them.)
         extra_rounds = 0 if exhaustive else max(0, settings.extra_transfer_rounds)
         first_hit_round: Optional[int] = None
+        last_gain_round = 0
 
         for k in range(1, max_rounds + 1):
             routes_to_scan: Dict[str, int] = {}
+            bt = bts[k]
+            round_start_bt = bt
             prev_arrival = arrival[k - 1]
             prev_parent = parent[k - 1]
 
@@ -1090,7 +1125,8 @@ class RaptorRouter:
                             marked.add(s_idx)
                             t_walk = target_walk_of(s_idx)
                             if t_walk is not None and arr_time + t_walk < bt:
-                                bt = arr_time + t_walk
+                                _lower_bounds(bts, k, arr_time + t_walk)
+                                bt = bts[k]
 
                     # board: can an earlier trip be caught from a prior round?
                     prev = prev_arrival[s_idx]
@@ -1155,7 +1191,8 @@ class RaptorRouter:
                         marked.add(n_idx)
                         t_walk = target_walk_of(n_idx)
                         if t_walk is not None and new_arr + t_walk < bt:
-                            bt = new_arr + t_walk
+                            _lower_bounds(bts, k, new_arr + t_walk)
+                            bt = bts[k]
                         budget = bt - base_arr
                         if budget <= 0:
                             break
@@ -1163,13 +1200,17 @@ class RaptorRouter:
             if not marked:
                 break  # nothing improved this round -> the search is exhausted
 
+            if bt < round_start_bt:
+                last_gain_round = k
+
             if not exhaustive:
                 if first_hit_round is None and (k - 1) >= int(min_transfers):
                     for t_idx in target_idx_to_walk:
                         if arrival[k][t_idx] < INF:
                             first_hit_round = k
                             break
-                if first_hit_round is not None and k >= first_hit_round + extra_rounds:
+                if (first_hit_round is not None
+                        and k >= max(first_hit_round, last_gain_round) + extra_rounds):
                     break
 
         # ---- Harvest journeys to any target seed ---- #
