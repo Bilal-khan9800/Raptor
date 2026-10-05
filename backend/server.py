@@ -140,11 +140,11 @@ async def _load_data_task():
 # wall-clock time so trips for the new service date go live automatically —
 # without a manual "Memory Sync" click or a process restart.
 DAILY_SYNC_ENABLED = os.environ.get("RAPTOR_DAILY_SYNC_ENABLED", "true").strip().lower() in ("1", "true", "yes")
-DAILY_SYNC_TIME = os.environ.get("RAPTOR_DAILY_SYNC_TIME", "01:30").strip()  # HH:MM, California time
+DAILY_SYNC_TIME = os.environ.get("RAPTOR_DAILY_SYNC_TIME", "00:05").strip()  # HH:MM, California time
 
 
 def _parse_daily_sync_time(value: str) -> Tuple[int, int]:
-    """Parse an HH:MM string into (hour, minute); falls back to 01:15."""
+    """Parse an HH:MM string into (hour, minute); falls back to 00:05."""
     try:
         h_str, m_str = value.split(":")
         hour, minute = int(h_str), int(m_str)
@@ -152,8 +152,8 @@ def _parse_daily_sync_time(value: str) -> Tuple[int, int]:
             return hour, minute
     except (ValueError, AttributeError):
         pass
-    print(f"[cron] invalid RAPTOR_DAILY_SYNC_TIME '{value}', defaulting to 01:30")
-    return 1, 30
+    print(f"[cron] invalid RAPTOR_DAILY_SYNC_TIME '{value}', defaulting to 00:05")
+    return 0, 5
 
 
 def _seconds_until_next_daily_sync(hour: int, minute: int) -> float:

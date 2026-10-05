@@ -380,6 +380,9 @@ def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
                 INNER JOIN calendar_services cs ON cs.service_id = t.service_id
                 INNER JOIN calendar_service_dates csd ON csd.service_id = cs.service_id
                 WHERE r.route_type = 'FLEXIBLE_CAR_ROUTE'
+                  -- Booking flips fixed_trip to true and dedicates the trip to
+                  -- that rider; it must never be offered to another search.
+                  AND t.fixed_trip = false
                   AND csd.service_date = :service_date
                 ORDER BY t.id, tn.rank
                 """
