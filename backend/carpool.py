@@ -33,6 +33,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, asdict, field
+from datetime import date
 from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
@@ -75,6 +76,10 @@ class CarpoolRide:
     # upsert/delete idempotent from the caller's own primary key.
     external_id: Optional[str] = None
     source: str = "raptor"  # 'raptor' | 'external'
+    # The ride's own service date (YYYY-MM-DD) for external rides. Their times
+    # are seconds from THAT midnight (past 86400 after midnight); the router
+    # gets them moved onto the loaded day (see CarpoolService._place).
+    service_date: Optional[str] = None
 
     def to_public(self, stops_cache) -> dict:
         def fmt(s):
@@ -240,12 +245,28 @@ def _limit_corridor(candidates: list, max_n: int) -> list:
     return [candidates[min(int(i * step), len(candidates) - 1)] for i in range(max_n)]
 
 
+class RideNotOnServiceDay(Exception):
+    """A valid external ride the loaded service day cannot use.
+
+    reason: 'ended' (over before the day began) or 'later' (runs on a later
+    day). AZ3 re-sends its open carpools every 15 minutes and RAPTOR reloads
+    them from PostgreSQL on every memory sync, so a 'later' ride goes live on
+    its own day without being kept here.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 # --------------------------------------------------------------------------- #
 # Service
 # --------------------------------------------------------------------------- #
 class CarpoolService:
     def __init__(self, router: RaptorRouter, persist_path: Optional[str] = None):
         self.router = router
+        # The day the router was loaded for; ride times are placed on it.
+        self.service_date: date = CONFIG.today_california()
         self.persist_path = persist_path or CONFIG.CARPOOL_PERSIST_PATH
         self.rides: dict[str, CarpoolRide] = {}
         # external_id (e.g. AZ3 flex route id) -> ride_id, for idempotent upsert/delete.
@@ -276,6 +297,30 @@ class CarpoolService:
         except Exception as exc:
             print(f"[carpool] geometry refresh failed for {ride.ride_id}: {exc}")
             return False
+
+    def _place(self, service_date: Optional[str], departure_times: List[int],
+               arrival_times: List[int]) -> Tuple[List[int], List[int]]:
+        """
+        Move a ride's times (seconds from midnight of its own service date)
+        onto the loaded day: -24 h for yesterday's ride, so a drive that started
+        last night is still boardable after midnight, +24 h for tomorrow's.
+        Raises RideNotOnServiceDay when the loaded day cannot use the ride.
+        Rides without a service date are taken as the loaded day's.
+        """
+        if not service_date:
+            return list(departure_times), list(arrival_times)
+        try:
+            ride_day = date.fromisoformat(str(service_date)[:10])
+        except ValueError:
+            raise ValueError(f"Invalid service_date: {service_date}")
+        shift = (ride_day - self.service_date).days * CONFIG.SECONDS_PER_DAY
+        deps = [int(t) + shift for t in departure_times]
+        arrs = [int(t) + shift for t in arrival_times]
+        if max(deps[-1], arrs[-1]) < 0:
+            raise RideNotOnServiceDay("ended")
+        if min(deps[0], arrs[0]) >= CONFIG.SECONDS_PER_DAY:
+            raise RideNotOnServiceDay("later")
+        return deps, arrs
 
     # ---- persistence -------------------------------------------------- #
     async def clear_all(self) -> None:
@@ -312,12 +357,17 @@ class CarpoolService:
                 if ride.status != "active":
                     self.rides[ride.ride_id] = ride
                     continue
+                try:
+                    deps, arrs = self._place(ride.service_date, ride.departure_times, ride.arrival_times)
+                except RideNotOnServiceDay as exc:
+                    print(f"[carpool] skip saved ride {ride.ride_id}: not on {self.service_date} ({exc.reason})")
+                    continue
                 self.router.add_ride(
                     route_id=ride.route_id,
                     trip_id=ride.trip_id,
                     stop_ids=ride.stop_ids,
-                    departure_times=ride.departure_times,
-                    arrival_times=ride.arrival_times,
+                    departure_times=deps,
+                    arrival_times=arrs,
                     route_name=ride.route_name,
                     agency_id="CARPOOL",
                     shape_id=ride.shape_id,
@@ -527,10 +577,14 @@ class CarpoolService:
         arrival_times: List[int],
         seats: Optional[int] = None,
         shape_coords: Optional[List[Tuple[float, float]]] = None,
+        service_date: Optional[str] = None,
     ) -> CarpoolRide:
         """
         Register/replace a ride whose stops and timetable were already computed
-        by an external system (AZ3 flex routes). Unlike `offer_ride`, no OSRM
+        by an external system (AZ3 flex routes). Times are seconds from midnight
+        of `service_date` (the ride's own day; past 86400 after midnight) and
+        are placed on the loaded day; RideNotOnServiceDay is raised, after any
+        earlier registration is dropped, when the loaded day cannot use it. Unlike `offer_ride`, no OSRM
         call or corridor detection happens here — the caller supplies the full
         stop sequence and timetable. Upsert is keyed on `external_id`, so
         calling this again for the same flex route (e.g. after Raptor's memory
@@ -561,6 +615,14 @@ class CarpoolService:
                     self.router.remove_ride(old.route_id)
                 self.rides.pop(existing_ride_id, None)
 
+            try:
+                router_deps, router_arrs = self._place(service_date, departure_times, arrival_times)
+            except RideNotOnServiceDay:
+                if existing_ride_id is not None:
+                    self._external_index.pop(external_id, None)
+                    self._persist()
+                raise
+
             ride_id = f"ext-{external_id}"
             route_id = f"CARPOOL:{ride_id}:p0"
             trip_id = f"CARPOOL:{ride_id}:t0"
@@ -570,8 +632,8 @@ class CarpoolService:
                 route_id=route_id,
                 trip_id=trip_id,
                 stop_ids=stop_ids,
-                departure_times=departure_times,
-                arrival_times=arrival_times,
+                departure_times=router_deps,
+                arrival_times=router_arrs,
                 route_name=route_name,
                 agency_id="CARPOOL",
                 shape_id=shape_id,
@@ -593,6 +655,7 @@ class CarpoolService:
                 shape_coords=coords,
                 external_id=external_id,
                 source="external",
+                service_date=str(service_date)[:10] if service_date else None,
             )
             self.rides[ride_id] = ride
             self._external_index[external_id] = ride_id
@@ -630,12 +693,17 @@ class CarpoolService:
                 self.router.remove_ride(ride.route_id)
                 ride.status = "full"
             elif ride.available_seats > 0 and ride.status == "full":
+                try:
+                    deps, arrs = self._place(ride.service_date, ride.departure_times, ride.arrival_times)
+                except RideNotOnServiceDay:
+                    self._persist()
+                    return ride
                 self.router.add_ride(
                     route_id=ride.route_id,
                     trip_id=ride.trip_id,
                     stop_ids=ride.stop_ids,
-                    departure_times=ride.departure_times,
-                    arrival_times=ride.arrival_times,
+                    departure_times=deps,
+                    arrival_times=arrs,
                     route_name=ride.route_name,
                     agency_id="CARPOOL",
                     shape_id=ride.shape_id,

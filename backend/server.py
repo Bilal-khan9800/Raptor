@@ -29,7 +29,7 @@ from config import CONFIG, CALIF_TZ, DEFAULT_SETTINGS, RuntimeSettings
 from raptor_engine import RaptorRouter
 from db_loader import load_all_data_from_db, load_active_carpool_trips
 from footpath_sync import refresh_footpaths_incremental
-from carpool import CarpoolService
+from carpool import CarpoolService, RideNotOnServiceDay
 from osrm_client import close_all as close_osrm
 from address_search import (
     EndPoint,
@@ -115,8 +115,13 @@ async def _load_data_task():
                             departure_times=trip["departure_times"],
                             arrival_times=trip["arrival_times"],
                             shape_coords=trip["shape_coords"],
+                            service_date=trip["service_date"],
                         )
                         loaded_from_db += 1
+                    except RideNotOnServiceDay:
+                        # Yesterday's carpool already over: only the ones still
+                        # running past midnight are loaded.
+                        pass
                     except ValueError as exc:
                         print(f"[carpool] skip PostgreSQL trip {trip['trip_db_id']}: {exc}")
                 print(f"[carpool] loaded {loaded_from_db} carpool trip(s) from PostgreSQL")
@@ -1668,6 +1673,9 @@ class CarpoolExternalUpsertBody(BaseModel):
     arrival_times: List[int]
     seats: int | None = None
     shape_coords: List[Tuple[float, float]] | None = None
+    # The ride's own service date (YYYY-MM-DD). Times count from its midnight
+    # (past 86400 after midnight) and are placed on the loaded day.
+    service_date: str | None = None
 
 
 @app.post("/api/carpool/external")
@@ -1684,7 +1692,14 @@ async def upsert_external_carpool(body: CarpoolExternalUpsertBody):
             arrival_times=body.arrival_times,
             seats=body.seats,
             shape_coords=body.shape_coords,
+            service_date=body.service_date,
         )
+    except RideNotOnServiceDay as exc:
+        # Valid, just not for the loaded day: 'later' goes live on its own day
+        # (memory sync / AZ3's resync), 'ended' is over.
+        return {"status": exc.reason, "external_id": body.external_id,
+                "service_date": body.service_date,
+                "loaded_service_date": carpool_service.service_date.isoformat()}
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     public = ride.to_public(stops_cache)

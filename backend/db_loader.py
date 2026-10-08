@@ -340,8 +340,9 @@ def load_all_data_from_db(
 
 def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
     """
-    Load AZ3 flex-route (carpool) trips for today's California service date
-    directly from Postgres — the same source of truth every other trip loads
+    Load AZ3 flex-route (carpool) trips for today's California service date,
+    plus yesterday's (a drive may run past midnight; CarpoolService places
+    each ride on today and drops the ones already over), directly from Postgres — the same source of truth every other trip loads
     from. This is what makes a carpool ride survive a RAPTOR restart on its
     own: the caller (server.py's ``_load_data_task``) registers each returned
     trip through ``CarpoolService.register_external_ride``, the exact same
@@ -373,7 +374,10 @@ def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
                        tn.rank,
                        tn.agency_node_id,
                        tn.arrival_time,
-                       tn.departure_time
+                       tn.departure_time,
+                       tn.arrival_day,
+                       tn.departure_day,
+                       csd.service_date
                 FROM trips t
                 INNER JOIN routes r ON r.id = t.route_id
                 INNER JOIN trip_nodes tn ON tn.trip_id = t.id
@@ -383,7 +387,7 @@ def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
                   -- Booking flips fixed_trip to true and dedicates the trip to
                   -- that rider; it must never be offered to another search.
                   AND t.fixed_trip = false
-                  AND csd.service_date = :service_date
+                  AND csd.service_date BETWEEN CAST(:service_date AS date) - 1 AND CAST(:service_date AS date)
                 ORDER BY t.id, tn.rank
                 """
             ),
@@ -402,12 +406,17 @@ def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
                     "stop_ids": [],
                     "arrival_times": [],
                     "departure_times": [],
+                    "service_date": str(row["service_date"]),
                 }
                 if row["shape_id"] is not None:
                     shape_ids.add(int(row["shape_id"]))
             trip["stop_ids"].append(str(row["agency_node_id"]))
-            trip["arrival_times"].append(_time_to_seconds(row["arrival_time"]))
-            trip["departure_times"].append(_time_to_seconds(row["departure_time"]))
+            # Seconds from the trip's own service-date midnight: past 86400
+            # for stops reached after midnight (arrival_day/departure_day).
+            trip["arrival_times"].append(
+                _time_to_seconds(row["arrival_time"]) + int(row["arrival_day"] or 0) * 86400)
+            trip["departure_times"].append(
+                _time_to_seconds(row["departure_time"]) + int(row["departure_day"] or 0) * 86400)
 
         shapes_by_id: Dict[int, list] = defaultdict(list)
         if shape_ids:
@@ -440,6 +449,7 @@ def load_active_carpool_trips(session: Session | None = None) -> List[dict]:
                 "stop_ids": trip["stop_ids"],
                 "arrival_times": trip["arrival_times"],
                 "departure_times": trip["departure_times"],
+                "service_date": trip["service_date"],
                 "shape_coords": shapes_by_id.get(int(shape_id), []) if shape_id is not None else [],
             })
         return result
