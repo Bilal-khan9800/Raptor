@@ -1,41 +1,37 @@
-# Big Folders
+# Dependencies and caches
 **/node_modules/
-**/build/
-**/.idea/
-**/.vscode/
 **/__pycache__/
+**/.venv/
+**/venv/
 
-# Data Files and Folders (GTFS and RAPTOR data)
+# Build output (made by npm run build / the release, never committed)
+Frontend/dist/
+backend/dist/
+
+# Runtime data (GTFS now loads from Postgres; these are old local copies)
 **/gtfs_data*/
 **/GTFSTransitData_*/
-**/raptor_data.pkl.*
+backend/data/
+backend/carpool_rides.json*
 *.pkl
 *.sqlite
 *.db
 *.csv
-*.json
-!package.json
-!tsconfig.json
-!composer.json
-
-# Compressed files
 *.zip
 *.tar
 *.gz
 *.7z
 *.rar
 
-# Environment and OS
+# Secrets: production settings live only on the server
 .env
-.env.production
-.env.vercel.local
-.env*.local
-.venv/
-env/
-venv/
+.env.*
+!.env.example
+
+# Editors, OS, logs
+.idea/
+.vscode/
+.vercel
 .DS_Store
 Thumbs.db
-
-# Logs
 *.log
-.vercel

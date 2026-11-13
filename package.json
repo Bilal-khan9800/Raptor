@@ -1,11 +1,13 @@
 {
-  "name": "raptor-standalone",
+  "name": "raptor",
   "private": true,
-  "description": "Standalone Raptor app (separate ports from AZ3-Smart-Transportation)",
+  "description": "RAPTOR journey engine (Python, backend/) and its map test page (Frontend/)",
   "scripts": {
-    "dev:backend": "npm run dev --prefix backend",
-    "dev:frontend": "npm run dev --prefix Frontend",
-    "build:frontend": "npm run build --prefix Frontend",
-    "build:serve": "npm run build --prefix Frontend && node scripts/copy-frontend-dist.cjs"
+    "dev:backend": "node scripts/python.mjs server.py",
+    "dev:frontend": "npm --prefix Frontend run dev",
+    "test": "node scripts/python.mjs -m unittest discover -s tests",
+    "lint": "npm --prefix Frontend run lint",
+    "build": "npm --prefix Frontend run build",
+    "release": "node scripts/release/release.mjs"
   }
 }

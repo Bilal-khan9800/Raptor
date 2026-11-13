@@ -2,7 +2,7 @@
 
 This explains the **RAPTOR engine** that powers trip search in AZ3.
 
-**Source file:** `AZ3-Smart-Transportation/raptor-backend/raptor_engine.py`
+**Source file:** `backend/raptor_engine.py` (this repo). Running and deploying are at the end of this file.
 
 **What you will learn:**
 1. How GTFS data gets loaded into memory
@@ -48,6 +48,9 @@ flowchart TB
 ## Part 1 — Loading GTFS into memory
 
 ### Where the files live
+
+> The engine now loads GTFS from Postgres at startup (`db_loader.py`) and refreshes it with the daily
+> sync (`DbSync.py`, `gtfs_sync/`); the folder layout below shows the GTFS file format the data comes from.
 
 ```
 gtfs_data/
@@ -678,3 +681,51 @@ A list of **journeys**, each made of **legs** (walk + transit + walk + transit..
 ---
 
 *Updated: 2026-06-12 — AZ3 backend: `raptor-backend/raptor_engine.py`*
+
+---
+
+## Running and deploying
+
+### Locally
+
+```bash
+py -3.12 -m venv backend/.venv            # once (python3.12 on macOS/Linux)
+backend/.venv/Scripts/pip install -r backend/requirements.lock   # backend/.venv/bin/pip elsewhere
+npm --prefix Frontend ci                   # once, for the map page
+```
+
+Copy `backend/.env.example` to `backend/.env` and fill it in (and `Frontend/.env.example` to
+`Frontend/.env`). Then:
+
+```bash
+npm run dev:backend      # the engine on 127.0.0.1:5004
+npm run dev:frontend     # the map page on :5174
+npm test                 # backend tests (backend/tests)
+npm run lint             # map page lint
+```
+
+`requirements.txt` lists the direct dependencies; `requirements.lock` holds the exact versions
+production runs. Change the first, refresh the second from a working venv (`pip freeze`), and
+commit both.
+
+### Deploying
+
+Raptor runs on its own droplet, behind nginx at `raptor.az3tech.com`. Release from `origin/main`:
+
+```bash
+npm run release              # checks, build, pack, tag, upload, go live, health check
+npm run release -- --status  # what is live
+npm run release -- --rollback
+npm run release -- --logs
+npm run release -- --dry-run # everything except tag, upload and deploy
+```
+
+The release tool is this repo's own `scripts/release/` and needs no other repo. It runs the tests and lint, builds the map page with the server's own settings, packs the
+engine and the page, and on the server (`scripts/release/server.sh`, uploaded as `~/deploy/raptor.sh`): unpacks into
+`~/raptor/releases/<id>`, builds or reuses the Python environment for the release's lock file,
+moves `~/raptor/current`, restarts the `raptor` service and waits for `/health` to report the
+data loaded, rolling back if it does not.
+
+Production settings live only on the server (`~/raptor/shared/.env`, and `frontend.env` for the
+map page) and differ from local ones; a release never ships or overwrites them. Never `git pull`,
+`pip install` or build on the server.
