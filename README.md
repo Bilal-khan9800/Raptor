@@ -720,9 +720,8 @@ npm run release -- --logs
 npm run release -- --dry-run # everything except tag, upload and deploy
 ```
 
-The release tool lives in `../AZ3-Smart-Transportation/scripts/release/` (the repos sit side by
-side). It runs the tests and lint, builds the map page with the server's own settings, packs the
-engine and the page, and on the server (`deploy-raptor.sh`): unpacks into
+The release tool is this repo's own `scripts/release/` and needs no other repo. It runs the tests and lint, builds the map page with the server's own settings, packs the
+engine and the page, and on the server (`scripts/release/server.sh`, uploaded as `~/deploy/raptor.sh`): unpacks into
 `~/raptor/releases/<id>`, builds or reuses the Python environment for the release's lock file,
 moves `~/raptor/current`, restarts the `raptor` service and waits for `/health` to report the
 data loaded, rolling back if it does not.

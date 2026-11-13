@@ -23,6 +23,7 @@ backend/                     Python engine + API server (FastAPI, Python 3.12)
 
 Frontend/                    Map test page (Vite + React), built into the release's dist/
 scripts/python.mjs           Runs backend/.venv's Python (npm test, npm run dev:backend)
+scripts/release/             This repo's release tool (release.mjs here, server.sh on the droplet)
 ```
 
 ## How this relates to the main backend
@@ -50,8 +51,8 @@ scripts/python.mjs           Runs backend/.venv's Python (npm test, npm run dev:
 ## Running and deploying
 
 See the end of [`README.md`](README.md). In short: `npm test`, `npm run lint`, and
-`npm run release` from `origin/main` (the release tool lives in
-`../AZ3-Smart-Transportation/scripts/release/`, server side `deploy-raptor.sh`).
+`npm run release` from `origin/main` (this repo's own `scripts/release/`: `release.mjs` here,
+`server.sh` on the droplet as `~/deploy/raptor.sh`; no other repo needed).
 
 - Raptor runs on **its own droplet** (SSH alias `az3-raptor-deploy`, user `deployer`), as the
   systemd service `raptor` on 127.0.0.1:5004 behind nginx (`raptor.az3tech.com`).

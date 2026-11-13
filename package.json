@@ -8,6 +8,6 @@
     "test": "node scripts/python.mjs -m unittest discover -s tests",
     "lint": "npm --prefix Frontend run lint",
     "build": "npm --prefix Frontend run build",
-    "release": "node ../AZ3-Smart-Transportation/scripts/release/release.mjs raptor"
+    "release": "node scripts/release/release.mjs"
   }
 }
