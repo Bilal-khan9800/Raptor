@@ -7,17 +7,22 @@ RAPTOR (Round-based Public Transit Routing) journey-planning engine: the trip-se
 ## Layout
 
 ```
-backend/                     Python engine + API server
+backend/                     Python engine + API server (FastAPI, Python 3.12)
   raptor_engine.py           Core RAPTOR algorithm
-  server.py                  API server exposing trip search
-  gtfs_sync/, db_loader.py, DbSync.py    GTFS ingestion into the in-memory/db model
+  server.py                  API server; also serves the map page from dist/ when present
+  db_loader.py, DbSync.py, gtfs_sync/   GTFS from Postgres into memory, and the daily sync
   address_search.py, geocoding.py, osrm_client.py   Supporting lookups
   system_nodes.py, footpath_sync.py, time_utils.py, carpool.py
-  config.py, env.production
-  db/                         DB access helpers
-  POSTGRES_SCHEMA.txt         Schema reference for the Postgres tables this reads
+  config.py                  Every setting and its default (read from backend/.env)
+  db/                        DB models and helpers
+  tests/                     Unit tests (npm test), no database needed
+  requirements.txt           Direct dependencies
+  requirements.lock          Exact versions production runs
+  .env.example               Setting names (production values live only on the server)
+  POSTGRES_SCHEMA.txt        Schema reference for the Postgres tables this reads
 
-Frontend/                    Vite + React frontend for this engine (separate from the main admin panel)
+Frontend/                    Map test page (Vite + React), built into the release's dist/
+scripts/python.mjs           Runs backend/.venv's Python (npm test, npm run dev:backend)
 ```
 
 ## How this relates to the main backend
@@ -26,7 +31,7 @@ Frontend/                    Vite + React frontend for this engine (separate fro
 
 ## Tech stack
 
-- **Python** — engine + sync scripts (`requirements.txt` for deps).
+- **Python 3.12** — engine + sync scripts (`requirements.txt` direct deps, `requirements.lock` exact versions).
 - **PostgreSQL** — GTFS data source (`POSTGRES_SCHEMA.txt` documents the tables read).
 - **OSRM** (`osrm_client.py`) — same routing engine the main backend uses, for street-level distances/footpaths.
 - **Vite + React** (`Frontend/`) — standalone UI for exercising/visualizing the engine, separate codebase from the main admin dashboard in `AZ3-Smart-Transportation/frontend-vite`.
@@ -40,4 +45,19 @@ Frontend/                    Vite + React frontend for this engine (separate fro
 ## What NOT to touch casually
 
 - `raptor_engine.py`'s core round-based loop — this is the algorithmically sensitive part; changes need to be validated against known-good trip queries, not just "it runs."
-- `env.production` — production config, treat as secret-adjacent.
+- `requirements.lock` — production installs exactly this; refresh it from a working venv when `requirements.txt` changes.
+
+## Running and deploying
+
+See the end of [`README.md`](README.md). In short: `npm test`, `npm run lint`, and
+`npm run release` from `origin/main` (the release tool lives in
+`../AZ3-Smart-Transportation/scripts/release/`, server side `deploy-raptor.sh`).
+
+- Raptor runs on **its own droplet** (SSH alias `az3-raptor-deploy`, user `deployer`), as the
+  systemd service `raptor` on 127.0.0.1:5004 behind nginx (`raptor.az3tech.com`).
+- Server layout: `~/raptor/releases/<id>`, `~/raptor/current`, `~/raptor/shared/` (`.env`,
+  `frontend.env`, `venvs/<hash>`). A release links its Python environment and `.env` in.
+- Startup loads every agency from Postgres; the health check waits for
+  `/health` to report `"data_loaded":true` and rolls back otherwise.
+- Production settings differ from local ones and live only on the server. Never `git pull`,
+  `pip install` or build on the server, and never upload a local `.env`.

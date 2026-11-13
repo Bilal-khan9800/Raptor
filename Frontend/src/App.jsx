@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { motion } from 'framer-motion';
 import './config';
-import { EMPTY_ENDPOINT } from './constants/endpoints';
+import { EMPTY_ENDPOINT, createEmptyEndpoint } from './constants/endpoints';
 import { normalizeDeparture, formatCaliforniaClock } from './utils/time';
 import {
   buildEndpointPayload,
@@ -20,7 +20,7 @@ import {
 } from './api/raptorApi';
 import { useMapbox } from './hooks/useMapbox';
 import MapOverlay from './components/map/MapOverlay';
-import EndpointPicker, { createEmptyEndpoint } from './components/sidebar/EndpointPicker';
+import EndpointPicker from './components/sidebar/EndpointPicker';
 import TimeDisplay from './components/sidebar/TimeDisplay';
 import ErrorAlert from './components/sidebar/ErrorAlert';
 import CarpoolSection from './components/sidebar/CarpoolSection';

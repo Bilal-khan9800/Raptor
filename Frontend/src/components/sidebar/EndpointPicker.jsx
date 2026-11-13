@@ -1,4 +1,3 @@
-import { EMPTY_ENDPOINT } from '../../constants/endpoints';
 import AddressInput from './AddressInput';
 
 export default function EndpointPicker({
@@ -69,8 +68,4 @@ export default function EndpointPicker({
       )}
     </div>
   );
-}
-
-export function createEmptyEndpoint(mode = 'node') {
-  return { ...EMPTY_ENDPOINT, mode };
 }

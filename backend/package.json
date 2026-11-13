@@ -1,9 +1,0 @@
-{
-  "name": "raptor-backend",
-  "private": true,
-  "description": "Standalone RAPTOR routing engine (FastAPI + Socket.IO)",
-  "scripts": {
-    "dev": "python server.py",
-    "start": "python server.py"
-  }
-}
